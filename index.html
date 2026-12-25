@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VR Block Test</title>
+<style>
+  body { margin:0; overflow:hidden; background:#000; font-family:sans-serif; }
+  #info { position:fixed; top:10px; left:10px; color:#fff; background:rgba(0,0,0,.6); padding:10px 14px; border-radius:8px; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+  "cannon-es": "https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js"
+} }
+</script>
+</head>
+<body>
+<div id="info">Grip or trigger: grab and throw<br>A or X button: reset blocks<br><b id="status">Loading...</b></div>
+<script>
+  // Shows problems on screen instead of leaving it black
+  const say = t => { document.getElementById('status').textContent = t; };
+  addEventListener('error', e => say('Error: ' + (e.message || 'a file failed to load')), true);
+  addEventListener('unhandledrejection', e => say('Error: ' + e.reason));
+  setTimeout(() => { if (!window.started) say('Game did not start. The 3D libraries may not have downloaded.'); }, 10000);
+</script>
+<script type="module">
+import * as THREE from 'three';
+import * as CANNON from 'cannon-es';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ---------- Scene ----------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87b5e0);
+
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 100);
+camera.position.set(0, 1.6, 0.3);
+camera.lookAt(0, 0.9, -0.7);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(devicePixelRatio);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor'); // floor matches your real floor
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x556644, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 1.4);
+sun.position.set(2, 4, 1);
+scene.add(sun);
+
+const grid = new THREE.GridHelper(20, 40, 0x335533, 0x335533);
+grid.position.y = 0.002;
+scene.add(grid);
+
+// ---------- Physics ----------
+const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.82, 0) });
+world.solver.iterations = 20;
+world.defaultContactMaterial.friction = 0.5;
+world.defaultContactMaterial.restitution = 0.15;
+
+const floor = new THREE.Mesh(
+  new THREE.PlaneGeometry(20, 20),
+  new THREE.MeshLambertMaterial({ color: 0x5a8a4a })
+);
+floor.rotation.x = -Math.PI / 2;
+scene.add(floor);
+
+const floorBody = new CANNON.Body({ mass: 0, shape: new CANNON.Plane() });
+floorBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+world.addBody(floorBody);
+
+// A box that never moves (used for the table)
+function addStatic(w, h, d, x, y, z, color) {
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshLambertMaterial({ color }));
+  mesh.position.set(x, y, z);
+  scene.add(mesh);
+  const body = new CANNON.Body({ mass: 0, shape: new CANNON.Box(new CANNON.Vec3(w / 2, h / 2, d / 2)) });
+  body.position.set(x, y, z);
+  world.addBody(body);
+}
+addStatic(1.2, 0.06, 0.6, 0, 0.82, -0.7, 0x8b5a2b); // table top
+for (const x of [-0.55, 0.55]) for (const z of [-0.45, -0.95]) addStatic(0.06, 0.79, 0.06, x, 0.395, z, 0x6b4320);
+
+// ---------- Blocks ----------
+const SIZE = 0.1;
+const blocks = [];
+const colors = [0xe84a4a, 0xf2a93b, 0xf5e14b, 0x4ac26b, 0x4a90e8, 0x9b59d0];
+const geometry = new THREE.BoxGeometry(SIZE, SIZE, SIZE);
+const shape = new CANNON.Box(new CANNON.Vec3(SIZE / 2, SIZE / 2, SIZE / 2));
+
+function addBlock(x, y, z) {
+  const mesh = new THREE.Mesh(geometry, new THREE.MeshLambertMaterial({ color: colors[blocks.length % colors.length] }));
+  scene.add(mesh);
+  const body = new CANNON.Body({ mass: 0.3, shape, angularDamping: 0.05 });
+  body.position.set(x, y, z);
+  world.addBody(body);
+  blocks.push({ mesh, body, start: new CANNON.Vec3(x, y, z), holder: null });
+}
+
+// A small pyramid on the table
+const tableTop = 0.85;
+[3, 2, 1].forEach((count, row) => {
+  for (let i = 0; i < count; i++) {
+    addBlock((i - (count - 1) / 2) * (SIZE + 0.005), tableTop + SIZE / 2 + row * SIZE, -0.7);
+  }
+});
+// Spare blocks at each side
+for (const x of [-0.45, -0.3, 0.3, 0.45]) addBlock(x, tableTop + SIZE / 2, -0.6);
+
+function resetBlocks() {
+  for (const b of blocks) {
+    if (b.holder) release(b.holder);
+    b.body.position.copy(b.start);
+    b.body.quaternion.set(0, 0, 0, 1);
+    b.body.velocity.setZero();
+    b.body.angularVelocity.setZero();
+  }
+}
+
+// ---------- Controllers ----------
+const hands = [];
+
+for (let i = 0; i < 2; i++) {
+  const grip = renderer.xr.getControllerGrip(i);
+  const model = new THREE.Mesh(
+    new THREE.SphereGeometry(0.035, 16, 12),
+    new THREE.MeshLambertMaterial({ color: 0x222222 })
+  );
+  grip.add(model);
+  scene.add(grip);
+
+  const hand = { grip, model, held: null, offset: new THREE.Matrix4(), history: [], buttons: new Set(), source: null, resetDown: false };
+  hands.push(hand);
+
+  const controller = renderer.xr.getController(i);
+  scene.add(controller);
+  controller.addEventListener('connected', e => { hand.source = e.data; });
+  controller.addEventListener('disconnected', () => { hand.source = null; hand.buttons.clear(); release(hand); });
+
+  for (const name of ['select', 'squeeze']) {
+    controller.addEventListener(name + 'start', () => {
+      hand.buttons.add(name);
+      if (!hand.held) grab(hand);
+    });
+    controller.addEventListener(name + 'end', () => {
+      hand.buttons.delete(name);
+      if (hand.buttons.size === 0) release(hand);
+    });
+  }
+}
+
+const handPos = new THREE.Vector3();
+const local = new THREE.Vector3();
+const inverse = new THREE.Matrix4();
+
+// Closest block to the hand, if one is within reach
+function nearestBlock(hand) {
+  hand.grip.getWorldPosition(handPos);
+  let best = null, bestDist = 0.07;
+  for (const b of blocks) {
+    if (b.holder) continue;
+    b.mesh.updateMatrixWorld();
+    local.copy(handPos).applyMatrix4(inverse.copy(b.mesh.matrixWorld).invert());
+    local.clampScalar(-SIZE / 2, SIZE / 2); // nearest point on the block
+    b.mesh.localToWorld(local);
+    const d = local.distanceTo(handPos);
+    if (d < bestDist) { best = b; bestDist = d; }
+  }
+  return best;
+}
+
+function buzz(hand, strength, ms) {
+  hand.source?.gamepad?.hapticActuators?.[0]?.pulse(strength, ms);
+}
+
+function grab(hand) {
+  const b = nearestBlock(hand);
+  if (!b) return;
+  hand.held = b;
+  b.holder = hand;
+  hand.history.length = 0;
+  hand.grip.updateMatrixWorld();
+  b.mesh.updateMatrixWorld();
+  hand.offset.copy(hand.grip.matrixWorld).invert().multiply(b.mesh.matrixWorld);
+  b.body.type = CANNON.Body.KINEMATIC;
+  b.body.mass = 0;
+  b.body.updateMassProperties();
+  b.body.velocity.setZero();
+  b.body.angularVelocity.setZero();
+  buzz(hand, 0.6, 40);
+}
+
+function release(hand) {
+  const b = hand.held;
+  if (!b) return;
+  hand.held = null;
+  b.holder = null;
+  b.body.type = CANNON.Body.DYNAMIC;
+  b.body.mass = 0.3;
+  b.body.updateMassProperties();
+  b.body.velocity.setZero();
+  b.body.angularVelocity.setZero();
+
+  // Throw speed = how far the block moved over the last moments
+  const h = hand.history;
+  if (h.length > 1) {
+    const first = h[0], last = h[h.length - 1];
+    const t = (last.time - first.time) / 1000;
+    if (t > 0) {
+      const v = last.pos.clone().sub(first.pos).divideScalar(t);
+      b.body.velocity.set(v.x, v.y, v.z);
+      const q = last.quat.clone().multiply(first.quat.clone().invert());
+      if (q.w < 0) q.set(-q.x, -q.y, -q.z, -q.w);
+      const s = Math.sqrt(1 - q.w * q.w);
+      if (s > 0.001) {
+        const speed = 2 * Math.acos(Math.min(q.w, 1)) / t / s;
+        b.body.angularVelocity.set(q.x * speed, q.y * speed, q.z * speed);
+      }
+    }
+  }
+  b.body.wakeUp();
+}
+
+const target = new THREE.Matrix4();
+const pos = new THREE.Vector3();
+const quat = new THREE.Quaternion();
+const scale = new THREE.Vector3();
+
+function updateHands(time, dt) {
+  for (const hand of hands) {
+    // A (right) or X (left) resets
+    const pressed = !!hand.source?.gamepad?.buttons[4]?.pressed;
+    if (pressed && !hand.resetDown) resetBlocks();
+    hand.resetDown = pressed;
+
+    const b = hand.held;
+    if (!b) {
+      // Glow green when a block is in reach
+      hand.model.material.color.set(nearestBlock(hand) ? 0x33ff66 : 0x222222);
+      continue;
+    }
+    hand.grip.updateMatrixWorld();
+    target.multiplyMatrices(hand.grip.matrixWorld, hand.offset).decompose(pos, quat, scale);
+    if (dt > 0) {
+      // Lets a held block knock other blocks over
+      b.body.velocity.set(
+        (pos.x - b.body.position.x) / dt,
+        (pos.y - b.body.position.y) / dt,
+        (pos.z - b.body.position.z) / dt
+      );
+    }
+    b.body.quaternion.set(quat.x, quat.y, quat.z, quat.w);
+    hand.history.push({ time, pos: pos.clone(), quat: quat.clone() });
+    while (hand.history.length > 1 && time - hand.history[0].time > 80) hand.history.shift();
+  }
+}
+
+renderer.domElement.addEventListener('webglcontextlost', () => say('Error: graphics context lost'));
+renderer.xr.addEventListener('sessionstart', () => say('In VR: put your headset on'));
+renderer.xr.addEventListener('sessionend', () => say('Ready'));
+
+// ---------- Main loop ----------
+let lastTime = 0;
+renderer.setAnimationLoop(time => {
+  const dt = Math.min((time - lastTime) / 1000, 0.05);
+  lastTime = time;
+
+  updateHands(time, dt);
+  if (dt > 0) world.step(dt / 2), world.step(dt / 2);
+
+  for (const b of blocks) {
+    b.mesh.position.copy(b.body.position);
+    b.mesh.quaternion.copy(b.body.quaternion);
+    if (b.body.position.y < -2 || b.body.position.length() > 15) {
+      b.body.position.copy(b.start);
+      b.body.velocity.setZero();
+      b.body.angularVelocity.setZero();
+    }
+  }
+  renderer.render(scene, camera);
+  if (!window.started) { window.started = true; say('Ready'); }
+});
+
+addEventListener('resize', () => {
+  if (renderer.xr.isPresenting) return;
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
