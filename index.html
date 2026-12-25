@@ -30,6 +30,7 @@ import * as THREE from 'three';
 import * as CANNON from 'cannon-es';
 import { VRButton } from 'three/addons/webxr/VRButton.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 // ---------- Scene ----------
 const scene = new THREE.Scene();
@@ -47,17 +48,14 @@ renderer.xr.setReferenceSpaceType('local-floor'); // floor matches your real flo
 document.body.appendChild(renderer.domElement);
 document.body.appendChild(VRButton.createButton(renderer));
 
-scene.add(new THREE.HemisphereLight(0xffffff, 0x556644, 1.6));
+const skyLight = new THREE.HemisphereLight(0xffffff, 0x556644, 1.6);
+scene.add(skyLight);
 const sun = new THREE.DirectionalLight(0xffffff, 1.4);
 sun.position.set(2, 4, 1);
 scene.add(sun);
 
-const grid = new THREE.GridHelper(20, 40, 0x335533, 0x335533);
-grid.position.y = 0.002;
-scene.add(grid);
-
 // ---------- Settings (remembered between visits where the browser allows) ----------
-const settings = { turn: 'snap', turnSpeed: 'medium', vignette: 'low', sound: 'on', haptics: 'on' };
+const settings = { turn: 'snap', turnSpeed: 'medium', vignette: 'low', sound: 'on', haptics: 'on', time: 'day', shadows: 'on' };
 try { Object.assign(settings, JSON.parse(localStorage.getItem('sandbox-settings') || '{}')); } catch {}
 const saveSettings = () => { try { localStorage.setItem('sandbox-settings', JSON.stringify(settings)); } catch {} };
 
@@ -90,6 +88,7 @@ const SOUNDS = {
   grab:    { wave: 'sine', from: 240, to: 180, time: 0.07, volume: 0.3 },
   jump:    { wave: 'sine', from: 160, to: 330, time: 0.14, volume: 0.2 },
   step:    { wave: 'noise', from: 500, to: 200, time: 0.08, volume: 0.18 },
+  boom:    { wave: 'noise', from: 1400, to: 40, time: 0.9, volume: 1 },
   freeze:  { wave: 'sine', from: 1500, to: 700, time: 0.2, volume: 0.2 },
   weld:    { wave: 'sawtooth', from: 90, to: 260, time: 0.3, volume: 0.2 },
   gravity: { wave: 'sine', from: 90, to: 240, time: 0.3, volume: 0.4 },
@@ -160,12 +159,12 @@ function impact(body, e) {
 
 // ---------- Physics ----------
 const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.82, 0) });
-world.solver.iterations = 30;
+world.solver.iterations = 20;
 world.defaultContactMaterial.friction = 0.5;
 world.defaultContactMaterial.restitution = 0.15;
 
 const floor = new THREE.Mesh(
-  new THREE.PlaneGeometry(20, 20),
+  new THREE.PlaneGeometry(400, 400),
   new THREE.MeshLambertMaterial({ color: 0x5a8a4a })
 );
 floor.rotation.x = -Math.PI / 2;
@@ -232,12 +231,201 @@ function spin(j, amount) {
   j.parent.angularVelocity.addScaledVector(-impulse, ip, j.parent.angularVelocity);
 }
 
+// ---------- Map ----------
+const statics = []; // solid parts of the map
+const MAP = 40;     // the walls stand this far from the middle
+
+// Meshes of one colour are merged into one, so the headset has far less to draw
+const scenery = new Map();
+function decor(geometry, color, x, y, z, rx = 0, ry = 0, rz = 0) {
+  geometry.applyQuaternion(euler(rx, ry, rz)).translate(x, y, z);
+  if (!scenery.has(color)) scenery.set(color, []);
+  scenery.get(color).push(geometry.index ? geometry.toNonIndexed() : geometry);
+}
+
+// A solid box. x, y, z is its middle.
+function solid(w, h, d, x, y, z, color, rx = 0, ry = 0, rz = 0) {
+  const body = new CANNON.Body({ mass: 0, material: solidMaterial,
+    shape: new CANNON.Box(new CANNON.Vec3(w / 2, h / 2, d / 2)) });
+  body.position.set(x, y, z);
+  const q = euler(rx, ry, rz);
+  body.quaternion.set(q.x, q.y, q.z, q.w);
+  world.addBody(body);
+  statics.push({ body, half: V(w / 2, h / 2, d / 2) });
+  if (color !== null) decor(new THREE.BoxGeometry(w, h, d), color, x, y, z, rx, ry, rz);
+}
+
+// A ramp from the ground up to "height". x, z is its foot; it climbs towards "heading".
+function ramp(x, z, height, width, heading, color) {
+  const slope = 0.36, length = height / Math.sin(slope), run = height / Math.tan(slope);
+  const along = V(0, 0, 1).applyQuaternion(yawQ(heading));
+  const middle = V(x, height / 2, z).addScaledVector(along, run / 2);
+  middle.y -= 0.06 / Math.cos(slope); // top surface meets the ground and the deck
+  const q = yawQ(heading).multiply(euler(-slope, 0, 0));
+  const e = new THREE.Euler().setFromQuaternion(q);
+  solid(width, 0.12, length, middle.x, middle.y, middle.z, color, e.x, e.y, e.z);
+}
+
+// Boundary walls
+for (const s of [-1, 1]) {
+  solid(MAP * 2, 3, 0.5, 0, 1.5, s * MAP, 0x8d949c);
+  solid(0.5, 3, MAP * 2, s * MAP, 1.5, 0, 0x8d949c);
+}
+
+// Plaza and paths
+decor(new THREE.CircleGeometry(6, 40), 0xb8b2a6, 0, 0.006, 0, -Math.PI / 2);
+for (const [w, d, x, z] of [[2, 30, 0, -20], [2, 30, 0, 20], [30, 2, -20, 0], [30, 2, 20, 0]])
+  decor(new THREE.PlaneGeometry(w, d), 0xa39d90, x, 0.004, z, -Math.PI / 2);
+
+// House: doorway facing the plaza, windows, and a flat roof you can walk on
+const brick = 0xb5654a, trim = 0xd9cfc0;
+decor(new THREE.PlaneGeometry(8, 7), 0x9a7b4f, -11, 0.012, -12, -Math.PI / 2);
+for (const x of [-13.9, -8.1]) solid(2.2, 3, 0.25, x, 1.5, -8.5, brick);      // front, beside the door
+solid(3.6, 0.4, 0.25, -11, 2.8, -8.5, trim);                                   // over the door
+solid(8, 3, 0.25, -11, 1.5, -15.5, brick);                                     // back
+for (const x of [-14.875, -7.125]) {                                           // sides with a window
+  solid(0.25, 1, 6.75, x, 0.5, -12, brick);
+  solid(0.25, 0.6, 6.75, x, 2.7, -12, brick);
+  solid(0.25, 1.4, 2.2, x, 1.7, -9.725, brick);
+  solid(0.25, 1.4, 2.2, x, 1.7, -14.275, brick);
+}
+solid(8.4, 0.2, 7.4, -11, 3.1, -12, 0x5d5f66);                                 // roof
+ramp(-5.9, -3.3, 3.2, 1.8, Math.PI, trim);                                     // up to the roof
+solid(1.8, 0.2, 2.2, -5.9, 3.1, -12.9, 0x5d5f66);                              // landing
+
+// Crates to climb, like a staircase
+const wood = [0x9a7b4f, 0x8a6a42, 0x7a5a36];
+[[0.5, 8, -6], [1, 8.9, -6], [1.5, 8.9, -6.9]].forEach(([tall, x, z], i) =>
+  solid(0.9, tall, 0.9, x, tall / 2, z, wood[i]));
+// Jumping course
+[[10.6, 1.5, -7.2], [12.6, 1.5, -8], [14.4, 1.8, -9.2], [15.6, 2.2, -11]].forEach(([x, top, z]) => {
+  solid(1.2, 0.2, 1.2, x, top - 0.1, z, 0x3b6ea5);
+  solid(0.2, top - 0.2, 0.2, x, (top - 0.2) / 2, z, 0x8d949c);
+});
+solid(3, 0.25, 3, 15.6, 2.675, -14, 0xf2a93b);
+
+// Big deck with a ramp and a railing
+solid(8, 0.3, 8, 14, 2.35, 12, 0x6f747c);
+for (const x of [10.3, 17.7]) for (const z of [8.3, 15.7]) solid(0.4, 2.2, 0.4, x, 1.1, z, 0x50545b);
+ramp(3.36, 12, 2.5, 2.5, Math.PI / 2, 0x8d949c);
+for (const x of [11, 14, 17]) solid(2.4, 0.1, 0.1, x, 3.3, 15.9, 0xf5e14b);
+for (const x of [10, 12, 14, 16, 18]) solid(0.1, 0.8, 0.1, x, 2.9, 15.9, 0x50545b);
+
+// Arena: a ring of low walls
+for (let i = 0; i < 10; i++) {
+  if (i === 2) continue; // way in
+  const a = i / 10 * Math.PI * 2;
+  solid(3.4, 1, 0.3, -14 + Math.cos(a) * 6, 0.5, 14 + Math.sin(a) * 6, 0xc9b27c, 0, Math.PI / 2 - a, 0);
+}
+
+// Trees, rocks and lamps. A fixed pattern, so the map is the same every time.
+let seed = 7;
+const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+for (let i = 0; i < 46; i++) {
+  const angle = i / 46 * Math.PI * 2 + random() * 0.1, far = 26 + random() * 11;
+  const x = Math.cos(angle) * far, z = Math.sin(angle) * far, tall = 1.6 + random();
+  solid(0.35, tall, 0.35, x, tall / 2, z, 0x6b4320);
+  decor(new THREE.ConeGeometry(1.3, 2.2, 8), 0x2f6b3a, x, tall + 0.8, z);
+  decor(new THREE.ConeGeometry(0.95, 1.7, 8), 0x3b8248, x, tall + 1.8, z);
+}
+for (let i = 0; i < 14; i++) {
+  const x = -34 + random() * 68, z = 19 + random() * 4, s = 0.4 + random() * 0.8;
+  solid(s, s * 0.7, s, x, s * 0.3, -z, 0x7d7f83, 0, random() * 3, 0);
+}
+const bulbs = new THREE.MeshBasicMaterial({ color: 0xfff0b0, fog: false });
+for (const [x, z] of [[5, 5], [-5, 5], [5, -5], [-5, -5], [1.8, 18], [1.8, -20], [20, 1.8], [-20, 1.8]]) {
+  solid(0.12, 3, 0.12, x, 1.5, z, 0x33363c);
+  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.18, 12, 8), bulbs);
+  bulb.position.set(x, 3.1, z);
+  scene.add(bulb);
+}
+
+for (const [color, list] of scenery) {
+  const mesh = new THREE.Mesh(mergeGeometries(list), new THREE.MeshLambertMaterial({ color }));
+  mesh.castShadow = mesh.receiveShadow = true;
+  scene.add(mesh);
+}
+floor.receiveShadow = true;
+
+// How high the solid ground is under a point
+function groundHeight(x, z, from) {
+  let best = 0;
+  for (const s of statics) {
+    const b = s.body, p = b.position;
+    if (Math.hypot(x - p.x, z - p.z) > s.half.length()) continue;
+    const inv = toQ(b.quaternion).invert();
+    const o = V(x - p.x, from - p.y, z - p.z).applyQuaternion(inv);
+    const d = V(0, -1, 0).applyQuaternion(inv);
+    let near = 0, far = from;
+    for (const k of ['x', 'y', 'z']) {
+      const t1 = (-s.half[k] - o[k]) / d[k], t2 = (s.half[k] - o[k]) / d[k];
+      near = Math.max(near, Math.min(t1, t2));
+      far = Math.min(far, Math.max(t1, t2));
+    }
+    if (near <= far && from - near > best) best = from - near;
+  }
+  return best;
+}
+
+// ---------- Sky and light ----------
+const SKIES = {
+  day:    { top: 0x4f8fd6, low: 0xbcd8ee, sun: 0xfff2dc, power: 1.6, fill: 1.3, at: [8, 16, 5] },
+  sunset: { top: 0x3a3f7a, low: 0xf39a63, sun: 0xffa352, power: 1.5, fill: 0.8, at: [16, 6, 4] },
+  night:  { top: 0x070b1c, low: 0x1b2747, sun: 0x8fa8ff, power: 0.5, fill: 0.45, at: [-6, 14, -8] }
+};
+const sky = new THREE.Mesh(new THREE.SphereGeometry(90, 24, 12), new THREE.ShaderMaterial({
+  uniforms: { top: { value: new THREE.Color() }, low: { value: new THREE.Color() } },
+  vertexShader: `varying vec3 at; void main() { at = position;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `uniform vec3 top; uniform vec3 low; varying vec3 at;
+    void main() { gl_FragColor = vec4(mix(low, top, pow(max(normalize(at).y, 0.0), 0.6)), 1.0);
+      #include <colorspace_fragment>
+    }`,
+  side: THREE.BackSide, depthWrite: false
+}));
+sky.renderOrder = -1;
+sky.frustumCulled = false;
+scene.add(sky);
+scene.fog = new THREE.Fog(0xbcd8ee, 30, 95);
+
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+sun.shadow.mapSize.set(1024, 1024);
+Object.assign(sun.shadow.camera, { left: -14, right: 14, top: 14, bottom: -14, near: 1, far: 60 });
+sun.shadow.bias = -0.0005;
+sun.shadow.normalBias = 0.03;
+scene.add(sun.target);
+const sunOffset = V();
+
+function applySky() {
+  const s = SKIES[settings.time] || SKIES.day;
+  sky.material.uniforms.top.value.set(s.top);
+  sky.material.uniforms.low.value.set(s.low);
+  scene.fog.color.set(s.low);
+  sun.color.set(s.sun);
+  sun.intensity = s.power;
+  skyLight.intensity = s.fill;
+  sunOffset.set(...s.at);
+  sun.castShadow = settings.shadows === 'on';
+}
+applySky();
+
+// Sharp shadows only near you, so the area follows you around
+function updateSun() {
+  const p = camera.getWorldPosition(V());
+  sky.position.copy(p);
+  sun.target.position.set(Math.round(p.x), 0, Math.round(p.z));
+  sun.position.copy(sun.target.position).add(sunOffset);
+}
+
+const shadowed = object => object.traverse(o => { if (o.isMesh) o.castShadow = o.receiveShadow = true; });
+
 // ---------- Ragdoll ----------
 const S = 1.25; // ragdoll size (about 2.2 m tall)
 
 // Builds one complete ragdoll, standing at x, z and facing "yaw"
-function createRagdoll(x, z, yaw) {
-const HOME = new THREE.Vector3(x, 0.01, z);
+function createRagdoll(x, z, yaw, y = 0) {
+const HOME = new THREE.Vector3(x, y + 0.01, z);
 const constraints = [];
 const blue = new THREE.MeshLambertMaterial({ color: 0x86a8ff, emissive: 0x101830 });
 const darkBlue = new THREE.MeshStandardMaterial({ color: 0x1c2c66, roughness: 0.4 });
@@ -395,8 +583,9 @@ function applyJointLimits(h) {
   }
 }
 
-const STAND_Y = HOME.y + 0.965 * S;   // pelvis height when standing
-const ANKLE_Y = HOME.y + 0.09 * S;
+let ground = y;
+let STAND_Y = HOME.y + 0.965 * S;   // pelvis height when standing
+let ANKLE_Y = HOME.y + 0.09 * S;
 const THIGH = 0.41 * S, SHIN = 0.40 * S, UPPER = 0.29 * S, FORE = 0.30 * S;
 const brain = {
   state: 'stand', time: 0, muscle: 1, yaw, step: null, lastSide: 'R',
@@ -478,6 +667,9 @@ function think(dt) {
 
   const pelvis = byName.pelvis.body;
   const pos = toV(pelvis.position);
+  ground = groundHeight(pos.x, pos.z, pos.y);
+  STAND_Y = ground + 0.01 + 0.965 * S;
+  ANKLE_Y = ground + 0.01 + 0.09 * S;
   const { c, v } = centreOfMass();
   const chestUp = V(0, 1, 0).applyQuaternion(toQ(byName.chest.body.quaternion));
   const floorSpeed = pelvis.velocity.length();
@@ -606,17 +798,17 @@ function think(dt) {
     let goal = local(0.09, -0.57, 0.04);
     let pole = V(sx * 0.4, 0, -1).applyQuaternion(chest.q);
 
-    if (brain.state === 'fall' && toV(byName.chest.body.position).y > 0.7) {
+    if (brain.state === 'fall' && toV(byName.chest.body.position).y > ground + 0.7) {
       // Put hands out to break the fall
       goal = shoulder.clone().addScaledVector(brain.fallDir, 0.55 * S).add(V(sx * 0.15, 0, 0).applyQuaternion(face));
-      goal.y = Math.max(shoulder.y - 0.5 * S, 0.1);
+      goal.y = Math.max(shoulder.y - 0.5 * S, ground + 0.1);
     } else if (brain.state === 'lifted' || (standing && lean.length() > 0.2)) {
       // Windmill the arms
       const a = brain.time * 11 + (s === 'L' ? 0 : 2);
       goal = local(0.42 + Math.cos(a) * 0.1, Math.sin(a) * 0.3, Math.cos(a) * 0.3);
     } else if (brain.state === 'getup') {
       goal = V(sx * 0.3 * S, 0, 0.3 * S).applyQuaternion(face).add(root.p);
-      goal.y = Math.max(root.p.y - 0.5 * S, 0.1);
+      goal.y = Math.max(root.p.y - 0.5 * S, ground + 0.1);
     } else if (brain.clutch && brain.clutch.side === s) {
       const b = brain.clutch.part.body;
       goal = brain.clutch.offset.clone().applyQuaternion(toQ(b.quaternion)).add(toV(b.position));
@@ -749,6 +941,7 @@ function remove() {
 }
 
 plantFeet();
+for (const p of parts) shadowed(p.mesh);
 const ragdoll = { parts, brain, think, applyMuscles, applyJointLimits, shove, reset, remove, setFrozen, frozen: false };
 for (const p of parts) p.ragdoll = ragdoll;
 return ragdoll;
@@ -758,7 +951,7 @@ return ragdoll;
 // ---------- Props ----------
 const props = [];
 const ragdolls = [];
-const MAX_PROPS = 60, MAX_RAGDOLLS = 4; // oldest ones vanish, to keep the frame rate up
+const MAX_PROPS = 50, MAX_RAGDOLLS = 3; // oldest ones vanish, to keep the frame rate up
 const allParts = () => ragdolls.flatMap(r => r.parts);
 const colors = [0xe84a4a, 0xf2a93b, 0xf5e14b, 0x4ac26b, 0x4a90e8, 0x9b59d0];
 let colorIndex = 0;
@@ -770,7 +963,38 @@ const simpleBox = (w, h, d, mass, color) => () => ({
   half: V(w / 2, h / 2, d / 2), mass, mesh: boxMesh(w, h, d, color()), shapes: [[boxShape(w, h, d)]]
 });
 
+// A prop made of several boxes: [width, height, depth, x, y, z, colour]
+const built = (half, mass, boxes) => () => {
+  const mesh = new THREE.Group(), shapes = [];
+  for (const [w, h, d, x, y, z, color] of boxes) {
+    const m = boxMesh(w, h, d, color);
+    m.position.set(x, y, z);
+    mesh.add(m);
+    shapes.push([boxShape(w, h, d), new CANNON.Vec3(x, y, z)]);
+  }
+  return { half: V(...half), mass, mesh, shapes };
+};
+const cylinder = (top, bottom, height, mass, color) => () => ({
+  half: V(bottom, height / 2, bottom), mass,
+  mesh: new THREE.Mesh(new THREE.CylinderGeometry(top, bottom, height, 14), lambert(color)),
+  shapes: [[new CANNON.Cylinder(top, bottom, height, 10)]]
+});
+
 const PROPS = {
+  chair: built([0.24, 0.47, 0.24], 3, [
+    [0.48, 0.06, 0.48, 0, -0.02, 0, 0x8b5a2b], [0.48, 0.48, 0.06, 0, 0.23, -0.21, 0x8b5a2b],
+    ...[[-0.2, -0.2], [0.2, -0.2], [-0.2, 0.2], [0.2, 0.2]].map(([x, z]) => [0.06, 0.42, 0.06, x, -0.26, z, 0x6b4320])]),
+  sofa: built([0.9, 0.42, 0.42], 18, [
+    [1.8, 0.4, 0.84, 0, -0.22, 0, 0x7a3b69], [1.8, 0.45, 0.22, 0, 0.19, -0.31, 0x8c477a],
+    [0.22, 0.3, 0.62, -0.79, 0.11, 0.11, 0x8c477a], [0.22, 0.3, 0.62, 0.79, 0.11, 0.11, 0x8c477a]]),
+  cone: cylinder(0.03, 0.18, 0.5, 0.6, 0xff6a1f),
+  tnt: cylinder(0.22, 0.22, 0.62, 5, 0xd92b2b),
+  domino: built([0.06, 0.12, 0.02], 0.2, [[0.12, 0.24, 0.04, 0, 0, 0, 0xf1ece0]]),
+  bigball: () => ({
+    half: V(0.45, 0.45, 0.45), mass: 1.2, round: true, material: bouncyMaterial,
+    mesh: new THREE.Mesh(new THREE.SphereGeometry(0.45, 28, 20), lambert(0x2fb8a0)),
+    shapes: [[new CANNON.Sphere(0.45)]]
+  }),
   block: simpleBox(0.1, 0.1, 0.1, 0.3, () => colors[colorIndex++ % colors.length]),
   crate: simpleBox(0.45, 0.45, 0.45, 4, () => 0x9a7b4f),
   plank: simpleBox(1.4, 0.06, 0.25, 3, () => 0xc19a6b),
@@ -807,15 +1031,74 @@ function addProp(kind, position, yaw) {
   body.quaternion.setFromEuler(0, yaw, 0);
   body.addEventListener('collide', e => {
     impact(body, e);
+    if (kind === 'tnt' && Math.abs(e.contact.getImpactVelocityAlongNormal()) > 5) fuse(body);
     const holder = props.find(b => b.body === body)?.holder;
     if (holder) buzz(holder, 0.35, 20); // feel what you are holding bump into things
   });
   world.addBody(body);
   def.mesh.position.copy(position);
   def.mesh.quaternion.copy(body.quaternion);
+  shadowed(def.mesh);
   scene.add(def.mesh);
-  props.push({ mesh: def.mesh, body, half: def.half, mass: def.mass, holder: null });
+  props.push({ kind, mesh: def.mesh, body, half: def.half, mass: def.mass, holder: null });
   if (props.length > MAX_PROPS) removeProp(props[0]);
+}
+
+// ---------- Explosions ----------
+// Bodies cannot be removed in the middle of a physics step, so blasts wait their turn
+const fused = new Set(), flashes = [];
+const fuse = body => fused.add(body);
+
+function explode() {
+  for (const body of [...fused]) {
+    fused.delete(body);
+    const prop = props.find(p => p.body === body);
+    if (!prop) continue;
+    const at = toV(body.position);
+    removeProp(prop);
+    const push = position => {
+      const away = toV(position).sub(at);
+      const far = away.length();
+      if (far > 4.5) return null;
+      return away.normalize().add(V(0, 0.5, 0)).multiplyScalar(11 * (1 - far / 5));
+    };
+    for (const p of props) {
+      const v = !p.frozen && !p.holder && push(p.body.position);
+      if (!v) continue;
+      p.body.velocity.x += v.x; p.body.velocity.y += v.y; p.body.velocity.z += v.z;
+      if (p.kind === 'tnt') setTimeout(() => fuse(p.body), 150); // chain reaction
+    }
+    for (const r of ragdolls) {
+      if (r.frozen) continue;
+      for (const part of r.parts) {
+        const v = push(part.body.position);
+        if (!v) continue;
+        part.body.velocity.x += v.x; part.body.velocity.y += v.y; part.body.velocity.z += v.z;
+        r.brain.muscle = 0.25;
+      }
+    }
+    const flash = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12),
+      new THREE.MeshBasicMaterial({ color: 0xffa630, transparent: true, depthWrite: false }));
+    flash.position.copy(at);
+    scene.add(flash);
+    flashes.push({ mesh: flash, age: 0 });
+    play('boom', at);
+    const near = Math.max(1 - camera.getWorldPosition(V()).distanceTo(at) / 12, 0);
+    if (near > 0) for (const hand of hands) buzz(hand, near, 250);
+  }
+}
+
+function updateFlashes(dt) {
+  for (const f of [...flashes]) {
+    f.age += dt;
+    f.mesh.scale.setScalar(0.3 + f.age * 9);
+    f.mesh.material.opacity = Math.max(1 - f.age / 0.35, 0);
+    if (f.age < 0.35) continue;
+    scene.remove(f.mesh);
+    f.mesh.geometry.dispose();
+    f.mesh.material.dispose();
+    flashes.splice(flashes.indexOf(f), 1);
+  }
 }
 
 // ---------- Freeze, weld and undo ----------
@@ -1496,11 +1779,19 @@ function updateHolster(dt) {
 }
 
 // ---------- Spawn menu ----------
-const ITEMS = [
-  ['block', 'Block'], ['crate', 'Crate'], ['ball', 'Ball'], ['barrel', 'Barrel'], ['plank', 'Plank'],
-  ['table', 'Table'], ['pyramid', 'Pyramid'], ['ragdoll', 'Ragdoll'], ['remove', 'Remover'], ['freeze', 'Freeze'], ['weld', 'Weld'],
-  ['unweld', 'Unweld'], ['undo', 'Undo'], ['clear', 'Clear all'], ['options', 'Options']
-];
+const TABS = {
+  props: [
+    ['block', 'Block'], ['crate', 'Crate'], ['ball', 'Ball'], ['barrel', 'Barrel'], ['plank', 'Plank'],
+    ['table', 'Table'], ['chair', 'Chair'], ['sofa', 'Sofa'], ['cone', 'Cone'], ['bigball', 'Big ball'],
+    ['tnt', 'TNT barrel'], ['dominoes', 'Dominoes'], ['pyramid', 'Pyramid'], ['ragdoll', 'Ragdoll']
+  ],
+  tools: [
+    ['remove', 'Remover'], ['freeze', 'Freeze'], ['weld', 'Weld'], ['unweld', 'Unweld'], ['undo', 'Undo'],
+    ['clear', 'Clear all'], ['options', 'Options']
+  ]
+};
+const ITEMS = [...TABS.props, ...TABS.tools];
+let tab = 'props';
 let selected = 'block', hovered = null, menuSnap = true;
 const canvas = document.createElement('canvas');
 canvas.width = 760; canvas.height = 698;
@@ -1518,11 +1809,16 @@ function drawMenu() {
   pen.fillRect(0, 0, 760, 698);
   pen.textAlign = 'center';
   pen.textBaseline = 'middle';
-  pen.fillStyle = '#35d6ff';
-  pen.font = 'bold 44px sans-serif';
-  pen.fillText('TOOL GUN', 380, 50);
+  pen.font = 'bold 38px sans-serif';
+  ['props', 'tools'].forEach((name, i) => {
+    const x = 16 + i * 368;
+    pen.fillStyle = name === tab ? '#35d6ff' : hovered === 'tab:' + name ? '#3a4a6a' : '#141c2e';
+    pen.fillRect(x, 14, 360, 70);
+    pen.fillStyle = name === tab ? '#06121c' : '#ffffff';
+    pen.fillText(name.toUpperCase(), x + 180, 49);
+  });
   pen.font = 'bold 32px sans-serif';
-  ITEMS.forEach(([id, label], i) => {
+  TABS[tab].forEach(([id, label], i) => {
     const x = 16 + (i % 3) * 248, y = 100 + Math.floor(i / 3) * 98;
     pen.fillStyle = id === selected ? '#35d6ff' : id === hovered ? '#3a4a6a' : '#1f2a40';
     pen.fillRect(x, y, 232, 86);
@@ -1545,13 +1841,15 @@ function menuHit(hand) {
   if (!hit) return null;
   const px = hit.uv.x * 760, py = (1 - hit.uv.y) * 698;
   const col = Math.floor((px - 16) / 248), row = Math.floor((py - 100) / 98);
+  if (py < 90) return { distance: hit.distance, id: px < 380 ? 'tab:props' : 'tab:tools' };
   const inside = col >= 0 && col < 3 && row >= 0 && row < 6;
-  return { distance: hit.distance, id: inside ? ITEMS[row * 3 + col]?.[0] : null };
+  return { distance: hit.distance, id: inside ? TABS[tab][row * 3 + col]?.[0] : null };
 }
 
 function choose(hand, id) {
   if (!id) return;
-  if (id === 'clear') clearAll();
+  if (id.startsWith('tab:')) tab = id.slice(4);
+  else if (id === 'clear') clearAll();
   else if (id === 'options') toggleOptions();
   else if (id === 'undo') undoLast();
   else { selected = id; weldFirst = null; }
@@ -1765,7 +2063,7 @@ function updateGravity(dt) {
   const body = (carried.prop || carried.part).body;
   const half = carried.prop?.half || V(0.15, 0.15, 0.15);
   const goal = from.clone().addScaledVector(aim, 0.3 + Math.max(half.x, half.y, half.z));
-  goal.y = Math.max(goal.y, 0.1);
+  goal.y = Math.max(goal.y, 0.1); // never under the floor
   if (carried.prop) {
     const v = goal.sub(toV(body.position)).multiplyScalar(12).clampLength(0, 18);
     body.velocity.set(v.x, v.y + 9.82 * dt, v.z);
@@ -1790,14 +2088,16 @@ const OPTIONS = [
   ['vignette', 'Comfort vignette', ['off', 'low', 'high']],
   ['sound', 'Sound', ['on', 'off']],
   ['haptics', 'Haptics', ['on', 'off']],
+  ['time', 'Time of day', ['day', 'sunset', 'night']],
+  ['shadows', 'Shadows', ['on', 'off']],
   [null, 'Close']
 ];
 const optionsCanvas = document.createElement('canvas');
-optionsCanvas.width = 640; optionsCanvas.height = 600;
+optionsCanvas.width = 640; optionsCanvas.height = 764;
 const ink = optionsCanvas.getContext('2d');
 const optionsTexture = new THREE.CanvasTexture(optionsCanvas);
 optionsTexture.colorSpace = THREE.SRGBColorSpace;
-const options = new THREE.Mesh(new THREE.PlaneGeometry(0.64, 0.6),
+const options = new THREE.Mesh(new THREE.PlaneGeometry(0.64, 0.764),
   new THREE.MeshBasicMaterial({ map: optionsTexture, transparent: true, depthTest: false }));
 options.renderOrder = 10; // drawn on top, so props cannot hide it
 options.visible = false;
@@ -1806,7 +2106,7 @@ let optionHovered = -1;
 
 function drawOptions() {
   ink.fillStyle = 'rgba(12,18,30,0.95)';
-  ink.fillRect(0, 0, 640, 600);
+  ink.fillRect(0, 0, 640, 764);
   ink.textBaseline = 'middle';
   ink.textAlign = 'center';
   ink.fillStyle = '#35d6ff';
@@ -1848,7 +2148,7 @@ function optionsHit(hand) {
   raycaster.set(from, aim);
   const hit = raycaster.intersectObject(options)[0];
   if (!hit) return null;
-  const row = Math.floor(((1 - hit.uv.y) * 600 - 96) / 82);
+  const row = Math.floor(((1 - hit.uv.y) * 764 - 96) / 82);
   return { distance: hit.distance, row: row >= 0 && row < OPTIONS.length ? row : -1 };
 }
 
@@ -1858,6 +2158,7 @@ function chooseOption(hand, row) {
   if (key) {
     settings[key] = values[(values.indexOf(settings[key]) + 1) % values.length];
     saveSettings();
+    applySky();
   } else options.visible = false;
   buzz(hand, 0.5, 30);
   play('click');
@@ -1937,6 +2238,7 @@ function raycast(from, aim, range) {
     normal.applyQuaternion(toQ(body.quaternion));
     best = { ...found, local, normal, distance: near };
   };
+  for (const s of statics) test(s.body, s.half, {});
   for (const b of props) if (!b.holder) test(b.body, b.half, { prop: b });
   for (const p of allParts()) {
     const s = p.body.shapes[0];
@@ -1955,6 +2257,7 @@ const sizes = {};
 function halfOf(kind) {
   if (kind === 'ragdoll') return V(0.45, 1.1, 0.25);
   if (kind === 'pyramid') return V(0.16, 0.15, 0.05);
+  if (kind === 'dominoes') return V(0.06, 0.12, 0.7);
   if (!sizes[kind]) {
     const def = PROPS[kind]();
     sizes[kind] = def.half;
@@ -1970,9 +2273,9 @@ function placement(kind, hit, point) {
   const normal = hit ? hit.normal : V(0, 1, 0);
   if (kind === 'ragdoll') {
     const at = point.clone().addScaledVector(flat(normal), 0.5);
-    at.y = 0;
+    at.y = groundHeight(at.x, at.z, point.y + 0.6);
     const clear = flat(at.clone().sub(player)).length() >= 0.8; // not on top of yourself
-    return { yaw, at, clear, center: at.clone().setY(1.1) };
+    return { yaw, at, clear, center: at.clone().add(V(0, 1.1, 0)) };
   }
   // Push it out of the surface so it does not start inside it
   const half = halfOf(kind);
@@ -1986,7 +2289,7 @@ function spawn(kind, hit, point) {
   const spot = placement(kind, hit, point);
   if (!spot.clear) return false;
   if (kind === 'ragdoll') {
-    const r = createRagdoll(spot.at.x, spot.at.z, spot.yaw);
+    const r = createRagdoll(spot.at.x, spot.at.z, spot.yaw, spot.at.y);
     ragdolls.push(r);
     if (ragdolls.length > MAX_RAGDOLLS) removeRagdoll(ragdolls[0]);
     remember(() => ragdolls.includes(r) && (removeRagdoll(r), true));
@@ -2001,6 +2304,9 @@ function spawn(kind, hit, point) {
       for (let i = 0; i < count; i++)
         add('block', base.clone().addScaledVector(across, (i - (count - 1) / 2) * 0.105).add(V(0, row * 0.101, 0)));
     });
+  } else if (kind === 'dominoes') {
+    const along = V(0, 0, 1).applyQuaternion(yawQ(spot.yaw));
+    for (let i = 0; i < 10; i++) add('domino', spot.center.clone().addScaledVector(along, (i - 4.5) * 0.145));
   } else add(kind, spot.center);
   remember(() => {
     const left = made.filter(m => props.includes(m));
@@ -2049,7 +2355,7 @@ function shoot(hand) {
   beamTime = 0.08;
   buzz(hand, worked ? 1 : 0.3, 40);
   play(selected === 'remove' ? 'remove' : selected === 'freeze' ? 'freeze' : 'shoot', from);
-  if (worked && PROPS[selected]) play('spawn', point);
+  if (worked && !['remove', 'freeze', 'weld', 'unweld'].includes(selected)) play('spawn', point);
 }
 
 
@@ -2138,6 +2444,8 @@ function tick(time) {
   updateGravity(dt);
   updatePreview();
   updateVignette(dt);
+  updateFlashes(dt);
+  updateSun();
   moveEars();
   if (beam.visible && (beamTime -= dt) <= 0) beam.visible = false;
   if (dt > 0) {
@@ -2147,14 +2455,20 @@ function tick(time) {
         r.applyMuscles(dt / 3);
         r.applyJointLimits(dt / 3);
       }
+      // Standing still on a ramp should not slide you down it
+      if (walk.lengthSq() === 0 && playerBody.velocity.y <= 0.1 && grounded()) {
+        playerBody.force.y += playerBody.mass * 9.82;
+        playerBody.velocity.set(playerBody.velocity.x, 0, playerBody.velocity.z);
+      }
       world.step(dt / 3);
     }
     syncPlayer();
     updateFeet(dt);
+    explode();
   }
 
   // Anything that falls out of the map is removed
-  const lost = body => body.position.y < -2 || body.position.length() > 40;
+  const lost = body => body.position.y < -2 || body.position.length() > 75;
   for (const r of [...ragdolls]) if (r.parts.some(p => lost(p.body))) removeRagdoll(r);
   for (const b of [...props]) if (lost(b.body)) removeProp(b);
 
