@@ -17,7 +17,7 @@
 </script>
 </head>
 <body>
-<div id="info">Left stick: walk &nbsp; Right stick: snap turn &nbsp; A: jump<br>Tool gun: hold Grip at your right hip, Trigger to shoot<br>Other hand: point at the menu and pull Trigger to choose<br>Grip: grab things &nbsp; Trigger: grab, or pull from range<br>X: clear everything &nbsp; Y: stand ragdolls up<br><b id="status">Loading...</b></div>
+<div id="info">Left stick: walk &nbsp; Right stick: snap turn &nbsp; A: jump<br>Tool gun: hold Grip at your right hip, Trigger to shoot<br>Other hand: point at the menu and pull Trigger to choose<br>Grip: grab things &nbsp; Trigger: grab, or pull from range<br>X: clear everything &nbsp; Y: stand ragdolls up<br>Click left stick: options<br><b id="status">Loading...</b></div>
 <script>
   // Shows problems on screen instead of leaving it black
   const say = t => { document.getElementById('status').textContent = t; };
@@ -55,6 +55,104 @@ scene.add(sun);
 const grid = new THREE.GridHelper(20, 40, 0x335533, 0x335533);
 grid.position.y = 0.002;
 scene.add(grid);
+
+// ---------- Settings (remembered between visits where the browser allows) ----------
+const settings = { turn: 'snap', turnSpeed: 'medium', vignette: 'low', sound: 'on', haptics: 'on' };
+try { Object.assign(settings, JSON.parse(localStorage.getItem('sandbox-settings') || '{}')); } catch {}
+const saveSettings = () => { try { localStorage.setItem('sandbox-settings', JSON.stringify(settings)); } catch {} };
+
+// ---------- Audio ----------
+// Every sound is generated in code, so there are no files to load
+let audio = null, noiseBuffer = null;
+const lastPlayed = {};
+
+function startAudio() {
+  const Context = window.AudioContext || window.webkitAudioContext || globalThis.AudioContext;
+  if (!Context) return;
+  if (!audio) {
+    audio = new Context();
+    noiseBuffer = audio.createBuffer(1, audio.sampleRate, audio.sampleRate);
+    const data = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+  }
+  if (audio.state === 'suspended') audio.resume();
+}
+
+// wave: 'noise' or an oscillator type. The pitch slides from "from" to "to".
+const SOUNDS = {
+  shoot:   { wave: 'sawtooth', from: 900, to: 120, time: 0.16, volume: 0.25 },
+  remove:  { wave: 'square', from: 200, to: 900, time: 0.22, volume: 0.15 },
+  spawn:   { wave: 'sine', from: 260, to: 620, time: 0.12, volume: 0.3 },
+  click:   { wave: 'square', from: 700, to: 700, time: 0.04, volume: 0.12 },
+  hover:   { wave: 'sine', from: 1100, to: 1100, time: 0.025, volume: 0.07 },
+  draw:    { wave: 'triangle', from: 180, to: 520, time: 0.12, volume: 0.3 },
+  holster: { wave: 'triangle', from: 420, to: 140, time: 0.12, volume: 0.3 },
+  grab:    { wave: 'sine', from: 240, to: 180, time: 0.07, volume: 0.3 },
+  jump:    { wave: 'sine', from: 160, to: 330, time: 0.14, volume: 0.2 },
+  step:    { wave: 'noise', from: 500, to: 200, time: 0.08, volume: 0.18 },
+  thud:    { wave: 'noise', from: 900, to: 100, time: 0.18, volume: 0.7 }
+};
+
+// position: where it comes from in the world. Leave it out for sounds "in your head".
+function play(name, position, loudness = 1) {
+  if (!audio || settings.sound !== 'on') return;
+  const s = SOUNDS[name], now = audio.currentTime;
+  if (now - (lastPlayed[name] || -1) < 0.04) return; // a pile of blocks must not deafen you
+  lastPlayed[name] = now;
+  let source, out;
+  const gain = audio.createGain();
+  if (s.wave === 'noise') {
+    source = audio.createBufferSource();
+    source.buffer = noiseBuffer;
+    out = audio.createBiquadFilter();
+    out.type = 'lowpass';
+    out.frequency.setValueAtTime(s.from, now);
+    out.frequency.exponentialRampToValueAtTime(s.to, now + s.time);
+    source.connect(out);
+  } else {
+    source = out = audio.createOscillator();
+    source.type = s.wave;
+    source.frequency.setValueAtTime(s.from, now);
+    source.frequency.exponentialRampToValueAtTime(s.to, now + s.time);
+  }
+  out.connect(gain);
+  gain.gain.setValueAtTime(Math.max(s.volume * loudness, 0.001), now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + s.time);
+  if (position) {
+    const panner = audio.createPanner();
+    panner.refDistance = 1.5;
+    panner.positionX.value = position.x;
+    panner.positionY.value = position.y;
+    panner.positionZ.value = position.z;
+    gain.connect(panner);
+    panner.connect(audio.destination);
+  } else gain.connect(audio.destination);
+  source.start(now);
+  source.stop(now + s.time);
+}
+
+// Put your ears where your head is
+function moveEars() {
+  if (!audio) return;
+  const l = audio.listener;
+  const p = camera.getWorldPosition(new THREE.Vector3());
+  const q = camera.getWorldQuaternion(new THREE.Quaternion());
+  const f = new THREE.Vector3(0, 0, -1).applyQuaternion(q), up = new THREE.Vector3(0, 1, 0).applyQuaternion(q);
+  if (l.positionX) {
+    l.positionX.value = p.x; l.positionY.value = p.y; l.positionZ.value = p.z;
+    l.forwardX.value = f.x; l.forwardY.value = f.y; l.forwardZ.value = f.z;
+    l.upX.value = up.x; l.upY.value = up.y; l.upZ.value = up.z;
+  } else {
+    l.setPosition(p.x, p.y, p.z);
+    l.setOrientation(f.x, f.y, f.z, up.x, up.y, up.z);
+  }
+}
+
+// A bump between physics bodies, louder the harder it is
+function impact(body, e) {
+  const speed = Math.abs(e.contact.getImpactVelocityAlongNormal());
+  if (speed > 1) play('thud', body.position, Math.min(speed / 6, 1));
+}
 
 // ---------- Physics ----------
 const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.82, 0) });
@@ -571,6 +669,7 @@ function applyMuscles(h) {
 // Blocks that hit hard knock it about
 for (const p of parts) {
   p.body.addEventListener('collide', e => {
+    if (/pelvis|chest|head/.test(p.name)) impact(p.body, e);
     const prop = props.find(b => b.body === e.body);
     if (!prop || prop.holder) return;
     const speed = Math.abs(e.contact.getImpactVelocityAlongNormal());
@@ -686,6 +785,11 @@ function addProp(kind, position, yaw) {
   for (const [shape, offset] of def.shapes) body.addShape(shape, offset);
   body.position.set(position.x, position.y, position.z);
   body.quaternion.setFromEuler(0, yaw, 0);
+  body.addEventListener('collide', e => {
+    impact(body, e);
+    const holder = props.find(b => b.body === body)?.holder;
+    if (holder) buzz(holder, 0.35, 20); // feel what you are holding bump into things
+  });
   world.addBody(body);
   def.mesh.position.copy(position);
   def.mesh.quaternion.copy(body.quaternion);
@@ -740,12 +844,29 @@ const head = new THREE.Vector3(), forward = new THREE.Vector3(), right = new THR
 
 const stick = v => Math.abs(v || 0) > 0.15 ? v : 0; // ignore stick drift
 
+const TURN_SPEEDS = { slow: 1.2, medium: 2, fast: 3 }; // radians per second
+let turning = 0;
+
+// Turn the world around your head, not around the middle of your room
+function turnRig(angle) {
+  camera.getWorldPosition(head);
+  head.y = rig.position.y;
+  rig.position.sub(head).applyAxisAngle(Y, angle).add(head);
+  rig.rotation.y += angle;
+}
+
 function updatePlayer(dt) {
   walk.set(0, 0, 0);
+  turning = 0;
   for (const hand of hands) {
     const pad = hand.source?.gamepad;
     if (!pad) continue;
     const x = stick(pad.axes[2]), y = stick(pad.axes[3]);
+    const click = !!pad.buttons[3]?.pressed;
+    if (hand.source.handedness === 'left') {
+      if (click && !hand.clickDown) toggleOptions();
+      hand.clickDown = click;
+    }
     const low = !!pad.buttons[4]?.pressed, high = !!pad.buttons[5]?.pressed; // A/X and B/Y
 
     if (hand.source.handedness === 'left') {
@@ -760,14 +881,16 @@ function updatePlayer(dt) {
       if (low && !hand.lowDown) clearAll();
       if (high && !hand.highDown) ragdolls.forEach(r => r.reset());
     } else {
-      // Snap turn 45 degrees around your head
-      if (turnReady && Math.abs(x) > 0.7) {
+      if (settings.turn === 'smooth') {
+        const amount = stick(pad.axes[2]);
+        if (amount) {
+          turnRig(-amount * TURN_SPEEDS[settings.turnSpeed] * dt);
+          turning = Math.abs(amount);
+        }
+      } else if (turnReady && Math.abs(x) > 0.7) { // 45 degree snap turn
         turnReady = false;
-        const angle = -Math.sign(x) * Math.PI / 4;
-        camera.getWorldPosition(head);
-        head.y = rig.position.y;
-        rig.position.sub(head).applyAxisAngle(Y, angle).add(head);
-        rig.rotation.y += angle;
+        turnRig(-Math.sign(x) * Math.PI / 4);
+        buzz(hand, 0.25, 20);
       } else if (Math.abs(pad.axes[2] || 0) < 0.3) {
         turnReady = true;
       }
@@ -791,7 +914,7 @@ function updatePlayer(dt) {
   step.set((head.x - playerBody.position.x) / dt, 0, (head.z - playerBody.position.z) / dt).clampLength(0, 6);
   playerBody.velocity.x = step.x + walk.x;
   playerBody.velocity.z = step.z + walk.z;
-  if (wantJump && grounded()) playerBody.velocity.y = 4.6;
+  if (wantJump && grounded()) { playerBody.velocity.y = 4.6; play('jump'); }
   wantJump = false;
 
   ragdollTouch = hands.some(h => h.part) ? 0.5 : Math.max(ragdollTouch - dt, 0);
@@ -977,6 +1100,11 @@ for (let i = 0; i < 2; i++) {
     controller.addEventListener(name + 'start', () => {
       hand.buttons.add(name);
       const trigger = name === 'select'; // select = trigger, squeeze = grip
+      startAudio();
+      if (trigger) {
+        const option = optionsHit(hand);
+        if (option) return chooseOption(hand, option.row);
+      }
       if (hand.gun) { if (trigger) shoot(hand); return; }
       if (trigger) {
         const hit = menuHit(hand);
@@ -989,7 +1117,10 @@ for (let i = 0; i < 2; i++) {
     controller.addEventListener(name + 'end', () => {
       hand.buttons.delete(name);
       // Letting go of the grip sends the gun straight back to your hip
-      if (hand.gun) { if (name === 'squeeze') holsterGun(); return; }
+      if (hand.gun) {
+        if (name === 'squeeze') { holsterGun(); buzz(hand, 0.4, 40); play('holster'); }
+        return;
+      }
       if (hand.buttons.size === 0) release(hand);
     });
   }
@@ -1024,7 +1155,8 @@ function aimAt(hand) {
 }
 
 function buzz(hand, strength, ms) {
-  hand.source?.gamepad?.hapticActuators?.[0]?.pulse(strength, ms);
+  if (settings.haptics !== 'on') return;
+  hand.source?.gamepad?.hapticActuators?.[0]?.pulse(strength, ms)?.catch?.(() => {});
 }
 
 // Closest ragdoll part to the hand, and the point on it to hold
@@ -1071,6 +1203,7 @@ function punch(hand, dt) {
   const hit = nearestPart(hand.grip.getWorldPosition(new THREE.Vector3()));
   if (!hit) return;
   hit.part.ragdoll.shove(hit.part, velocity.multiplyScalar(0.8));
+  play('thud', hit.part.body.position, 0.9);
   buzz(hand, 1, 60);
   hand.cooldown = 0.35;
 }
@@ -1108,6 +1241,7 @@ function holdPart(hand, hit, from) {
     hand.anchor, new CANNON.Vec3(), 2500); // strength of your grip
   world.addConstraint(hand.drag);
   buzz(hand, 0.8, 50);
+  play('grab', hit.part.body.position);
 }
 
 function holdProp(hand, b, fromRange) {
@@ -1133,6 +1267,7 @@ function holdProp(hand, b, fromRange) {
   b.body.angularVelocity.setZero();
   b.body.collisionFilterMask = 1; // does not push your own body or hands
   buzz(hand, 0.6, 40);
+  play('grab', b.body.position);
 }
 
 function release(hand) {
@@ -1145,6 +1280,7 @@ function release(hand) {
   if (!b) return;
   hand.held = null;
   b.holder = null;
+  buzz(hand, 0.2, 20);
   setTimeout(() => { if (!b.holder) b.body.collisionFilterMask = -1; }, 400);
   b.body.type = CANNON.Body.DYNAMIC;
   b.body.mass = b.mass;
@@ -1232,6 +1368,7 @@ function drawGun(hand) {
   gun.rotation.set(0, 0, 0);
   menuSnap = true;
   buzz(hand, 0.7, 50);
+  play('draw');
 }
 
 const nearHolster = hand => hand.grip.getWorldPosition(V()).distanceTo(holster.getWorldPosition(V())) < 0.2;
@@ -1246,29 +1383,36 @@ function updateHolster(dt) {
   const offset = V(0.23, 0, 0.02).applyQuaternion(yawQ(bodyYaw));
   holster.position.set(camera.position.x + offset.x, Math.max(camera.position.y * 0.56, 0.35), camera.position.z + offset.z);
   holster.rotation.y = bodyYaw;
-  leather.emissive.set(!gunHand && hands.some(h => h.model && nearHolster(h)) ? 0x1f6b2a : 0x000000);
+  let ready = false;
+  for (const hand of hands) {
+    const near = !gunHand && !!hand.model && nearHolster(hand);
+    if (near && !hand.atHip) buzz(hand, 0.3, 25);
+    hand.atHip = near;
+    ready = ready || near;
+  }
+  leather.emissive.set(ready ? 0x1f6b2a : 0x000000);
 }
 
 // ---------- Spawn menu ----------
 const ITEMS = [
   ['block', 'Block'], ['crate', 'Crate'], ['ball', 'Ball'], ['barrel', 'Barrel'], ['plank', 'Plank'],
-  ['table', 'Table'], ['pyramid', 'Pyramid'], ['ragdoll', 'Ragdoll'], ['remove', 'Remover'], ['clear', 'Clear all']
+  ['table', 'Table'], ['pyramid', 'Pyramid'], ['ragdoll', 'Ragdoll'], ['remove', 'Remover'], ['clear', 'Clear all'], ['options', 'Options']
 ];
 let selected = 'block', hovered = null, menuSnap = true;
 const canvas = document.createElement('canvas');
-canvas.width = 512; canvas.height = 600;
+canvas.width = 512; canvas.height = 698;
 const pen = canvas.getContext('2d');
 const menuTexture = new THREE.CanvasTexture(canvas);
 menuTexture.colorSpace = THREE.SRGBColorSpace;
-const menu = new THREE.Mesh(new THREE.PlaneGeometry(0.256, 0.3),
+const menu = new THREE.Mesh(new THREE.PlaneGeometry(0.256, 0.349),
   new THREE.MeshBasicMaterial({ map: menuTexture, transparent: true }));
 menu.visible = false;
 scene.add(menu);
 
 function drawMenu() {
-  pen.clearRect(0, 0, 512, 600);
+  pen.clearRect(0, 0, 512, 698);
   pen.fillStyle = 'rgba(12,18,30,0.92)';
-  pen.fillRect(0, 0, 512, 600);
+  pen.fillRect(0, 0, 512, 698);
   pen.textAlign = 'center';
   pen.textBaseline = 'middle';
   pen.fillStyle = '#35d6ff';
@@ -1290,22 +1434,23 @@ const raycaster = new THREE.Raycaster();
 
 // Where a hand is pointing on the menu, or null
 function menuHit(hand) {
-  if (!menu.visible || hand === gunHand || !hand.model) return null;
+  if (!menu.visible || hand === gunHand || !hand.model || optionsHit(hand)) return null;
   const from = hand.controller.getWorldPosition(V());
   const aim = V(0, 0, -1).applyQuaternion(hand.controller.getWorldQuaternion(new THREE.Quaternion()));
   raycaster.set(from, aim);
   const hit = raycaster.intersectObject(menu)[0];
   if (!hit) return null;
-  const px = hit.uv.x * 512, py = (1 - hit.uv.y) * 600;
+  const px = hit.uv.x * 512, py = (1 - hit.uv.y) * 698;
   const col = Math.floor((px - 16) / 248), row = Math.floor((py - 100) / 98);
-  const inside = col >= 0 && col < 2 && row >= 0 && row < 5;
+  const inside = col >= 0 && col < 2 && row >= 0 && row < 6;
   return { distance: hit.distance, id: inside ? ITEMS[row * 2 + col]?.[0] : null };
 }
 
 function choose(hand, id) {
   if (!id) return;
-  if (id === 'clear') clearAll(); else selected = id;
+  if (id === 'clear') clearAll(); else if (id === 'options') toggleOptions(); else selected = id;
   buzz(hand, 0.5, 30);
+  play('click');
   drawMenu();
 }
 
@@ -1313,13 +1458,148 @@ function updateMenu(dt) {
   menu.visible = !!gunHand;
   if (!gunHand) return;
   gun.updateWorldMatrix(true, false);
-  const goal = gun.getWorldPosition(V()).add(V(0, 0.27, 0));
+  const goal = gun.getWorldPosition(V()).add(V(0, 0.29, 0));
   if (menuSnap) menu.position.copy(goal); else menu.position.lerp(goal, Math.min(1, dt * 14));
   menuSnap = false;
   menu.lookAt(camera.getWorldPosition(V()));
   menu.updateMatrixWorld(true);
-  const over = hands.map(menuHit).find(h => h)?.id || null;
-  if (over !== hovered) { hovered = over; drawMenu(); }
+  const pointing = hands.find(h => menuHit(h)?.id);
+  const over = pointing ? menuHit(pointing).id : null;
+  if (over !== hovered) {
+    hovered = over;
+    drawMenu();
+    if (pointing) { buzz(pointing, 0.15, 10); play('hover'); }
+  }
+}
+
+// ---------- Options panel ----------
+const OPTIONS = [
+  ['turn', 'Turning', ['snap', 'smooth']],
+  ['turnSpeed', 'Smooth turn speed', ['slow', 'medium', 'fast']],
+  ['vignette', 'Comfort vignette', ['off', 'low', 'high']],
+  ['sound', 'Sound', ['on', 'off']],
+  ['haptics', 'Haptics', ['on', 'off']],
+  [null, 'Close']
+];
+const optionsCanvas = document.createElement('canvas');
+optionsCanvas.width = 640; optionsCanvas.height = 600;
+const ink = optionsCanvas.getContext('2d');
+const optionsTexture = new THREE.CanvasTexture(optionsCanvas);
+optionsTexture.colorSpace = THREE.SRGBColorSpace;
+const options = new THREE.Mesh(new THREE.PlaneGeometry(0.64, 0.6),
+  new THREE.MeshBasicMaterial({ map: optionsTexture, transparent: true, depthTest: false }));
+options.renderOrder = 10; // drawn on top, so props cannot hide it
+options.visible = false;
+scene.add(options);
+let optionHovered = -1;
+
+function drawOptions() {
+  ink.fillStyle = 'rgba(12,18,30,0.95)';
+  ink.fillRect(0, 0, 640, 600);
+  ink.textBaseline = 'middle';
+  ink.textAlign = 'center';
+  ink.fillStyle = '#35d6ff';
+  ink.font = 'bold 44px sans-serif';
+  ink.fillText('OPTIONS', 320, 48);
+  ink.font = 'bold 30px sans-serif';
+  OPTIONS.forEach(([key, label], i) => {
+    const y = 96 + i * 82;
+    ink.fillStyle = i === optionHovered ? '#3a4a6a' : '#1f2a40';
+    ink.fillRect(20, y, 600, 70);
+    ink.fillStyle = '#ffffff';
+    ink.textAlign = key ? 'left' : 'center';
+    ink.fillText(label, key ? 44 : 320, y + 35);
+    if (!key) return;
+    ink.textAlign = 'right';
+    ink.fillStyle = '#35d6ff';
+    ink.fillText(settings[key].toUpperCase(), 596, y + 35);
+  });
+  optionsTexture.needsUpdate = true;
+}
+
+function toggleOptions() {
+  options.visible = !options.visible;
+  if (!options.visible) return;
+  // Appears in front of you and stays put
+  const at = camera.getWorldPosition(V());
+  const ahead = flat(V(0, 0, -1).applyQuaternion(camera.getWorldQuaternion(new THREE.Quaternion()))).normalize();
+  options.position.copy(at).addScaledVector(ahead, 0.9).add(V(0, -0.1, 0));
+  options.lookAt(at);
+  options.updateMatrixWorld(true);
+  optionHovered = -1;
+  drawOptions();
+}
+
+function optionsHit(hand) {
+  if (!options.visible || !hand.model) return null;
+  const from = hand.controller.getWorldPosition(V());
+  const aim = V(0, 0, -1).applyQuaternion(hand.controller.getWorldQuaternion(new THREE.Quaternion()));
+  raycaster.set(from, aim);
+  const hit = raycaster.intersectObject(options)[0];
+  if (!hit) return null;
+  const row = Math.floor(((1 - hit.uv.y) * 600 - 96) / 82);
+  return { distance: hit.distance, row: row >= 0 && row < OPTIONS.length ? row : -1 };
+}
+
+function chooseOption(hand, row) {
+  if (row < 0) return;
+  const [key, , values] = OPTIONS[row];
+  if (key) {
+    settings[key] = values[(values.indexOf(settings[key]) + 1) % values.length];
+    saveSettings();
+  } else options.visible = false;
+  buzz(hand, 0.5, 30);
+  play('click');
+  drawOptions();
+}
+
+function updateOptions() {
+  if (!options.visible) return;
+  const pointing = hands.find(h => optionsHit(h)?.row >= 0);
+  const row = pointing ? optionsHit(pointing).row : -1;
+  if (row === optionHovered) return;
+  optionHovered = row;
+  drawOptions();
+  if (pointing) { buzz(pointing, 0.15, 10); play('hover'); }
+}
+
+// ---------- Comfort vignette ----------
+// Darkens the edge of your view while the game is moving you
+const vignette = new THREE.Mesh(new THREE.PlaneGeometry(4, 4), new THREE.ShaderMaterial({
+  uniforms: { strength: { value: 0 }, inner: { value: 0.7 } },
+  vertexShader: `varying vec2 at; void main() { at = position.xy;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `uniform float strength; uniform float inner; varying vec2 at;
+    void main() { float angle = atan(length(at), 0.3);
+      gl_FragColor = vec4(0.0, 0.0, 0.0, smoothstep(inner, inner + 0.22, angle) * strength); }`,
+  transparent: true, depthTest: false, depthWrite: false
+}));
+vignette.position.z = -0.3;
+vignette.renderOrder = 100;
+vignette.frustumCulled = false;
+vignette.visible = false;
+camera.add(vignette);
+
+function updateVignette(dt) {
+  const u = vignette.material.uniforms;
+  const moving = walk.length() > 0.2 || turning > 0 || Math.abs(playerBody.velocity.y) > 2;
+  const goal = settings.vignette !== 'off' && moving ? 1 : 0;
+  u.strength.value += (goal - u.strength.value) * Math.min(1, dt * 8);
+  u.inner.value = settings.vignette === 'high' ? 0.45 : 0.7; // radians from the centre
+  vignette.visible = u.strength.value > 0.01;
+}
+
+// ---------- Footsteps and landing ----------
+let stride = 0, fallSpeed = 0;
+function updateFeet(dt) {
+  const onGround = grounded();
+  if (onGround && fallSpeed > 2.5) {
+    play('thud', null, Math.min(fallSpeed / 10, 0.6));
+    for (const hand of hands) buzz(hand, Math.min(fallSpeed / 8, 1), 60);
+  }
+  fallSpeed = onGround ? 0 : Math.max(-playerBody.velocity.y, 0);
+  stride = onGround ? stride + walk.length() * dt : 0;
+  if (stride > 0.8) { stride = 0; play('step'); }
 }
 
 // ---------- Shooting ----------
@@ -1403,6 +1683,8 @@ function shoot(hand) {
   beam.visible = true;
   beamTime = 0.08;
   buzz(hand, 1, 40);
+  play(selected === 'remove' ? 'remove' : 'shoot', from);
+  if (selected !== 'remove') play('spawn', point);
 }
 
 
@@ -1416,8 +1698,17 @@ function updateHands(time, dt) {
     updateHandModel(hand, dt);
     hand.laser.visible = false;
     hand.laser.material.color.set(0x33ff66);
-    if (hand.gun) { hand.last = null; continue; }
-    const onMenu = menuHit(hand);
+    const onOptions = optionsHit(hand);
+    if (hand.gun) {
+      hand.last = null;
+      if (onOptions) {
+        hand.laser.visible = true;
+        hand.laser.material.color.set(0xffffff);
+        hand.laser.scale.z = onOptions.distance;
+      }
+      continue;
+    }
+    const onMenu = onOptions || menuHit(hand);
     if (onMenu) { // white pointer on the menu
       hand.laser.visible = true;
       hand.laser.material.color.set(0xffffff);
@@ -1433,6 +1724,8 @@ function updateHands(time, dt) {
       const at = hand.grip.getWorldPosition(new THREE.Vector3());
       const near = nearestProp(at) || nearestPart(at);
       hand.model.skin.color.set(near ? 0x7ce88a : 0xe8b48f);
+      if (near && !hand.wasNear) buzz(hand, 0.15, 15);
+      hand.wasNear = !!near;
       const aimed = near ? null : aimAt(hand);
       if (aimed) {
         hand.laser.visible = true;
@@ -1459,7 +1752,7 @@ function updateHands(time, dt) {
 }
 
 renderer.domElement.addEventListener('webglcontextlost', () => say('Error: graphics context lost'));
-renderer.xr.addEventListener('sessionstart', () => say('In VR: put your headset on'));
+renderer.xr.addEventListener('sessionstart', () => { startAudio(); say('In VR: put your headset on'); });
 renderer.xr.addEventListener('sessionend', () => say('Ready'));
 
 holsterGun();
@@ -1473,7 +1766,10 @@ function tick(time) {
   updatePlayer(dt);
   updateHolster(dt);
   updateMenu(dt);
+  updateOptions();
   updateHands(time, dt);
+  updateVignette(dt);
+  moveEars();
   if (beam.visible && (beamTime -= dt) <= 0) beam.visible = false;
   if (dt > 0) {
     for (const r of ragdolls) r.think(dt);
@@ -1485,6 +1781,7 @@ function tick(time) {
       world.step(dt / 3);
     }
     syncPlayer();
+    updateFeet(dt);
   }
 
   // Anything that falls out of the map is removed
