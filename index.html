@@ -128,7 +128,6 @@ const darkBlue = new THREE.MeshStandardMaterial({ color: 0x1c2c66, roughness: 0.
 const parts = [];
 const joints = [];
 const byName = {};
-let ragdollLimp = false;
 
 function capsule(group, radius, length, x, y, z, sideways) {
   const m = new THREE.Mesh(new THREE.CapsuleGeometry(radius * S, length * S, 8, 20), blue);
@@ -155,59 +154,62 @@ function addPart(name, x, y, z, half, mass, draw) {
   const body = new CANNON.Body({ mass, shape, linearDamping: 0.05, angularDamping: 0.15 });
   const start = new CANNON.Vec3(HOME.x + x * S, HOME.y + y * S, HOME.z + z * S);
   body.position.copy(start);
-  body.type = CANNON.Body.STATIC; // holds its pose until touched
   world.addBody(body);
   const mesh = new THREE.Group();
   draw(mesh);
   scene.add(mesh);
   const part = { name, body, mesh, start, mass, local: new CANNON.Vec3(x * S, y * S, z * S) };
-  body.addEventListener('collide', e => {
-    if (!ragdollLimp && blocks.some(b => b.body === e.body)) wakeRagdoll();
-  });
   parts.push(part);
   byName[name] = part;
 }
 
-// Torso: stacked rounded rings, like the reference picture
+// Torso: stacked rounded rings. Pieces overlap so there are no gaps.
 addPart('pelvis', 0, 0.98, 0, [0.15, 0.08, 0.10], 11, g => {
-  capsule(g, 0.085, 0.12, 0, 0, 0, true);
+  capsule(g, 0.09, 0.13, 0, -0.01, 0, true);
+  ball(g, 0.09, -0.085, -0.07, 0);
+  ball(g, 0.09, 0.085, -0.07, 0);
+  ball(g, 0.095, 0, 0.07, 0);
 });
 addPart('abdomen', 0, 1.155, 0, [0.14, 0.08, 0.09], 9, g => {
-  capsule(g, 0.053, 0.18, 0, -0.04, 0, true).scale.z = 1;
-  capsule(g, 0.056, 0.19, 0, 0.042, 0, true);
+  capsule(g, 0.068, 0.15, 0, -0.04, 0, true);
+  capsule(g, 0.072, 0.16, 0, 0.04, 0, true);
+  ball(g, 0.095, 0, 0.08, 0);
 });
 addPart('chest', 0, 1.375, 0, [0.17, 0.125, 0.11], 15, g => {
-  capsule(g, 0.065, 0.18, 0, -0.075, 0, true);
-  capsule(g, 0.085, 0.20, 0, 0.02, 0, true);
-  capsule(g, 0.06, 0.22, 0, 0.07, 0, true);
-  capsule(g, 0.045, 0.05, 0, 0.135, 0, false); // neck
+  capsule(g, 0.08, 0.16, 0, -0.085, 0, true);
+  capsule(g, 0.105, 0.17, 0, 0.0, 0, true);
+  capsule(g, 0.07, 0.32, 0, 0.055, 0, true); // shoulders
+  capsule(g, 0.055, 0.14, 0, 0.14, 0);       // neck
 });
 addPart('head', 0, 1.66, 0, 0.12, 5, g => {
-  ball(g, 0.12, 0, 0, 0);
-  ball(g, 0.016, -0.043, 0.015, 0.11, darkBlue);
-  ball(g, 0.016, 0.043, 0.015, 0.11, darkBlue);
+  ball(g, 0.125, 0, 0, 0);
+  capsule(g, 0.05, 0.07, 0, -0.11, 0);
+  ball(g, 0.016, -0.043, 0.015, 0.116, darkBlue);
+  ball(g, 0.016, 0.043, 0.015, 0.116, darkBlue);
 });
 
 for (const [side, sx] of [['L', 1], ['R', -1]]) {
   addPart('upperArm' + side, sx * 0.245, 1.29, 0, [0.05, 0.135, 0.05], 3, g => {
-    ball(g, 0.072, 0, 0.13, 0);
-    capsule(g, 0.053, 0.19, 0, 0, 0);
+    ball(g, 0.08, -sx * 0.015, 0.14, 0);
+    capsule(g, 0.063, 0.28, 0, -0.005, 0);
   });
   addPart('foreArm' + side, sx * 0.245, 0.99, 0, [0.043, 0.135, 0.043], 2, g => {
-    capsule(g, 0.045, 0.20, 0, 0, 0);
+    capsule(g, 0.054, 0.29, 0, 0, 0);
   });
   addPart('hand' + side, sx * 0.245, 0.77, 0, [0.025, 0.06, 0.045], 1, g => {
-    box(g, 0.05, 0.12, 0.09);
-    capsule(g, 0.016, 0.04, -sx * 0.01, 0.01, 0.055);
+    ball(g, 0.048, 0, 0.065, 0);
+    box(g, 0.055, 0.12, 0.09);
+    capsule(g, 0.02, 0.05, -sx * 0.01, 0.015, 0.05);
   });
   addPart('thigh' + side, sx * 0.095, 0.70, 0, [0.07, 0.195, 0.07], 8, g => {
-    capsule(g, 0.078, 0.26, 0, -0.005, 0);
+    capsule(g, 0.092, 0.39, 0, -0.005, 0);
   });
   addPart('shin' + side, sx * 0.095, 0.285, 0, [0.055, 0.19, 0.055], 5, g => {
-    capsule(g, 0.06, 0.28, 0, 0, 0);
+    capsule(g, 0.072, 0.40, 0, 0.005, 0);
   });
   addPart('foot' + side, sx * 0.095, 0.045, 0.045, [0.055, 0.04, 0.12], 2, g => {
-    box(g, 0.11, 0.08, 0.24);
+    ball(g, 0.065, 0, 0.04, -0.045);
+    box(g, 0.13, 0.085, 0.25);
   });
 }
 
@@ -219,7 +221,9 @@ function addJoint(a, b, x, y, z, limit) {
     A.body, pivot.vsub(A.local), B.body, pivot.vsub(B.local));
   c.collideConnected = false;
   world.addConstraint(c);
-  joints.push({ parent: A.body, child: B.body, limit });
+  joints.push({ parent: A.body, child: B.body, limit, name: b, parentName: a,
+    pivotP: new THREE.Vector3().copy(pivot.vsub(A.local)),
+    pivotC: new THREE.Vector3().copy(pivot.vsub(B.local)) });
 }
 const hinge = (min, max) => ({ hinge: true, min, max });
 const socket = (rest, center, cone, twist) => ({
@@ -283,7 +287,6 @@ function spin(j, amount) {
 }
 
 function applyJointLimits(h) {
-  if (!ragdollLimp) return;
   for (const { body } of parts) body.updateInertiaWorld(true);
   for (let pass = 0; pass < 4; pass++) {
     for (const j of joints) {
@@ -296,7 +299,7 @@ function applyJointLimits(h) {
       const speed = rel.length();
       if (pass === 0 && speed > 1e-4) {
         rel.scale(1 / speed, axis);
-        spin(j, -speed * 0.04);
+        spin(j, -speed * 0.02);
       }
 
       allowedRotation(j.limit);
@@ -315,30 +318,337 @@ function applyJointLimits(h) {
   }
 }
 
-function wakeRagdoll() {
-  if (ragdollLimp) return;
-  ragdollLimp = true;
+// ----- Muscles and balance (the "Euphoria" part) -----
+const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+const STAND_Y = HOME.y + 0.965 * S;   // pelvis height when standing
+const ANKLE_Y = HOME.y + 0.09 * S;
+const THIGH = 0.41 * S, SHIN = 0.40 * S, UPPER = 0.29 * S, FORE = 0.30 * S;
+const brain = {
+  state: 'stand', time: 0, muscle: 1, yaw: 0, step: null, lastSide: 'R',
+  plant: { L: V(), R: V() }, fallDir: V(0, 0, 1), clutch: null, stillTime: 0, from: null
+};
+const pose = {};
+for (const p of parts) pose[p.name] = { p: V(), q: new THREE.Quaternion() };
+const jointOf = {};
+for (const j of joints) jointOf[j.name] = j;
+
+const toV = c => V(c.x, c.y, c.z);
+const toQ = c => new THREE.Quaternion(c.x, c.y, c.z, c.w);
+const yawQ = a => new THREE.Quaternion().setFromAxisAngle(V(0, 1, 0), a);
+const euler = (x, y, z) => new THREE.Quaternion().setFromEuler(new THREE.Euler(x, y, z));
+
+// Put a part's pose where its joint says it must be
+function place(name, q) {
+  const j = jointOf[name], t = pose[name], parent = pose[j.parentName];
+  t.q.copy(q);
+  t.p.copy(j.pivotP).applyQuaternion(parent.q).add(parent.p)
+    .sub(j.pivotC.clone().applyQuaternion(q));
+}
+const jointPos = name => {
+  const j = jointOf[name], parent = pose[j.parentName];
+  return j.pivotP.clone().applyQuaternion(parent.q).add(parent.p);
+};
+
+// Two-bone IK: aim an arm or leg so its end reaches "goal"
+function reach(upper, lower, l1, l2, goal, pole, sign) {
+  const root = jointPos(upper);
+  const d = goal.clone().sub(root);
+  const dist = clamp(d.length(), Math.abs(l1 - l2) + 0.05, l1 + l2 - 0.002);
+  d.normalize();
+  const side = pole.clone().addScaledVector(d, -pole.dot(d)).normalize();
+  const a = (l1 * l1 - l2 * l2 + dist * dist) / (2 * dist);
+  const mid = d.clone().multiplyScalar(a).addScaledVector(side, Math.sqrt(Math.max(l1 * l1 - a * a, 0)));
+  const u = mid.clone().normalize();
+  const v = d.clone().multiplyScalar(dist).sub(mid).normalize();
+  const hingeAxis = side.clone().cross(d).multiplyScalar(sign);
+  for (const [name, bone] of [[upper, u], [lower, v]]) {
+    const y = bone.clone().negate();
+    const x = hingeAxis.clone().addScaledVector(y, -hingeAxis.dot(y)).normalize();
+    const z = x.clone().cross(y);
+    place(name, new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z)));
+  }
+}
+
+function centreOfMass() {
+  const c = V(), v = V();
+  let m = 0;
   for (const p of parts) {
-    p.body.type = CANNON.Body.DYNAMIC;
-    p.body.mass = p.mass;
-    p.body.updateMassProperties();
-    p.body.wakeUp();
+    c.addScaledVector(toV(p.body.position), p.mass);
+    v.addScaledVector(toV(p.body.velocity), p.mass);
+    m += p.mass;
+  }
+  return { c: c.divideScalar(m), v: v.divideScalar(m) };
+}
+
+const flat = v => V(v.x, 0, v.z);
+const isHeld = () => hands.some(h => h.part);
+
+function plantFeet() {
+  for (const s of ['L', 'R']) brain.plant[s].copy(flat(toV(byName['foot' + s].body.position)));
+  brain.step = null;
+}
+
+function setState(state) {
+  brain.state = state;
+  brain.time = 0;
+  brain.stillTime = 0;
+}
+
+// Something hit the ragdoll: go weak for a moment and hold the sore spot
+function hurt(part, amount) {
+  brain.muscle = Math.min(brain.muscle, clamp(1 - amount * 0.12, 0.25, 1));
+  if (/hand|foreArm|upperArm|foot|shin/.test(part.name)) return;
+  const local = toQ(part.body.quaternion).invert();
+  brain.clutch = { part, side: brain.lastSide === 'L' ? 'R' : 'L', time: 1.4,
+    offset: V(0, 0, 0.17 * S).applyQuaternion(local) };
+}
+
+function think(dt) {
+  brain.time += dt;
+  brain.muscle = Math.min(1, brain.muscle + dt * 0.7);
+  if (brain.clutch && (brain.clutch.time -= dt) <= 0) brain.clutch = null;
+
+  const pelvis = byName.pelvis.body;
+  const pos = toV(pelvis.position);
+  const { c, v } = centreOfMass();
+  const chestUp = V(0, 1, 0).applyQuaternion(toQ(byName.chest.body.quaternion));
+  const floorSpeed = pelvis.velocity.length();
+  const capture = flat(c).addScaledVector(flat(v), 0.25); // where it needs a foot
+  const middle = brain.plant.L.clone().add(brain.plant.R).multiplyScalar(0.5);
+  const lean = capture.clone().sub(middle);
+  const lifted = isHeld() && pos.y > STAND_Y + 0.25;
+
+  // Change what it is doing
+  if (lifted && brain.state !== 'lifted') setState('lifted');
+  else if (brain.state === 'lifted' && !lifted) setState('fall');
+  else if (brain.state === 'stand' && brain.time > 0.4 &&
+           (lean.length() > 0.8 || chestUp.y < 0.45 || pos.y < STAND_Y * 0.65)) {
+    setState('fall');
+    brain.fallDir.copy(flat(v).lengthSq() > 0.2 ? flat(v) : flat(chestUp)).normalize();
+  } else if (brain.state === 'fall') {
+    brain.stillTime = floorSpeed < 0.5 && !isHeld() ? brain.stillTime + dt : 0;
+    if (brain.stillTime > 1.5) {
+      setState('getup');
+      brain.from = { p: pos.clone(), q: toQ(pelvis.quaternion) };
+      const f = V(0, 0, 1).applyQuaternion(brain.from.q);
+      const up = V(0, 1, 0).applyQuaternion(brain.from.q);
+      if (flat(f).length() < 0.5) f.copy(up).multiplyScalar(f.y > 0 ? -1 : 1);
+      brain.yaw = Math.atan2(f.x, f.z);
+      brain.plant.L.copy(flat(pos)).add(V(0.12 * S, 0, 0).applyQuaternion(yawQ(brain.yaw)));
+      brain.plant.R.copy(flat(pos)).add(V(-0.12 * S, 0, 0).applyQuaternion(yawQ(brain.yaw)));
+    }
+  } else if (brain.state === 'getup') {
+    if (isHeld() && brain.time > 0.3) setState('fall');
+    else if (brain.time > 2.6) { setState('stand'); plantFeet(); }
+  }
+
+  const standing = brain.state === 'stand';
+  const f = V(0, 0, 1).applyQuaternion(yawQ(brain.yaw));
+  const player = camera.getWorldPosition(V());
+
+  // Turn to face the player
+  if (standing) {
+    let turn = Math.atan2(player.x - pos.x, player.z - pos.z) - brain.yaw;
+    turn = Math.atan2(Math.sin(turn), Math.cos(turn));
+    brain.yaw += clamp(turn, -1.2 * dt, 1.2 * dt);
+  }
+  const face = yawQ(brain.yaw);
+  const sideOf = s => V((s === 'L' ? 1 : -1) * 0.12 * S, 0, 0).applyQuaternion(face);
+
+  // Stumbling steps to stay balanced
+  if (standing) {
+    if (!brain.step) {
+      let side = null;
+      if (lean.length() > 0.14) {
+        side = brain.lastSide === 'L' ? 'R' : 'L';
+      } else {
+        for (const s of ['L', 'R']) {
+          const home = flat(pos).add(sideOf(s));
+          if (brain.plant[s].distanceTo(home) > 0.3) side = s;
+        }
+      }
+      if (side) {
+        const to = capture.clone().add(sideOf(side));
+        if (lean.length() > 0.14) to.add(lean.clone().multiplyScalar(0.4));
+        brain.step = { side, from: brain.plant[side].clone(), to, t: 0 };
+        brain.lastSide = side;
+      }
+    }
+    if (brain.step) {
+      brain.step.t += dt / 0.22;
+      const st = brain.step;
+      brain.plant[st.side].lerpVectors(st.from, st.to, Math.min(st.t, 1));
+      if (st.t >= 1) brain.step = null;
+    }
+  }
+
+  // Where the hips should be
+  const root = pose.pelvis;
+  if (standing) {
+    const mid = brain.plant.L.clone().add(brain.plant.R).multiplyScalar(0.5);
+    const give = flat(pos).sub(mid).multiplyScalar(0.55);
+    root.p.copy(mid).add(give);
+    root.p.y = STAND_Y - (brain.step ? 0.06 : 0.01) - (1 - brain.muscle) * 0.25;
+    root.q.copy(face);
+  } else if (brain.state === 'getup') {
+    const k = THREE.MathUtils.smoothstep(brain.time, 0, 2.3);
+    const goal = brain.plant.L.clone().add(brain.plant.R).multiplyScalar(0.5);
+    goal.y = STAND_Y;
+    root.p.lerpVectors(brain.from.p, goal, k);
+    root.p.y = THREE.MathUtils.lerp(brain.from.p.y, STAND_Y, THREE.MathUtils.smoothstep(brain.time, 0.5, 2.3));
+    root.q.copy(brain.from.q).slerp(face, THREE.MathUtils.smoothstep(brain.time, 0, 1.6));
+  } else {
+    root.p.copy(pos);
+    root.q.copy(toQ(pelvis.quaternion));
+  }
+
+  // Spine and head
+  const bend = standing ? clamp(-lean.dot(f) * 0.5, -0.25, 0.25) : brain.state === 'fall' ? 0.15 : 0;
+  const curl = bend + (1 - brain.muscle) * 0.35;
+  place('abdomen', root.q.clone().multiply(euler(curl * 0.5, 0, 0)));
+  place('chest', pose.abdomen.q.clone().multiply(euler(curl * 0.5, 0, 0)));
+  const look = player.clone().sub(jointPos('head')).applyQuaternion(pose.chest.q.clone().invert());
+  place('head', pose.chest.q.clone().multiply(euler(
+    clamp(-Math.atan2(look.y, Math.hypot(look.x, look.z)), -0.4, 0.4),
+    clamp(Math.atan2(look.x, look.z), -0.8, 0.8), 0)));
+
+  // Legs
+  for (const s of ['L', 'R']) {
+    const sx = s === 'L' ? 1 : -1;
+    let goal;
+    if (standing || brain.state === 'getup') {
+      goal = brain.plant[s].clone();
+      goal.y = ANKLE_Y + (brain.step?.side === s ? Math.sin(Math.PI * Math.min(brain.step.t, 1)) * 0.18 : 0);
+    } else {
+      // Kick while lifted, tuck while falling
+      const kick = brain.state === 'lifted' ? Math.sin(brain.time * 9 + (s === 'L' ? 0 : Math.PI)) : 0;
+      goal = V(sx * 0.11 * S, -0.68 * S, (0.05 + kick * 0.3) * S).applyQuaternion(root.q).add(root.p);
+    }
+    reach('thigh' + s, 'shin' + s, THIGH, SHIN, goal, V(0, 0, 1).applyQuaternion(root.q), 1);
+    const q = standing || brain.state === 'getup' ? face : pose['shin' + s].q;
+    place('foot' + s, q.clone());
+  }
+
+  // Arms
+  const chest = pose.chest;
+  for (const s of ['L', 'R']) {
+    const sx = s === 'L' ? 1 : -1;
+    const shoulder = jointPos('upperArm' + s);
+    const local = (x, y, z) => V(x * sx * S, y * S, z * S).applyQuaternion(chest.q).add(shoulder);
+    let goal = local(0.09, -0.57, 0.04);
+    let pole = V(sx * 0.4, 0, -1).applyQuaternion(chest.q);
+
+    if (brain.state === 'fall' && toV(byName.chest.body.position).y > 0.7) {
+      // Put hands out to break the fall
+      goal = shoulder.clone().addScaledVector(brain.fallDir, 0.55 * S).add(V(sx * 0.15, 0, 0).applyQuaternion(face));
+      goal.y = Math.max(shoulder.y - 0.5 * S, 0.1);
+    } else if (brain.state === 'lifted' || (standing && lean.length() > 0.2)) {
+      // Windmill the arms
+      const a = brain.time * 11 + (s === 'L' ? 0 : 2);
+      goal = local(0.42 + Math.cos(a) * 0.1, Math.sin(a) * 0.3, Math.cos(a) * 0.3);
+    } else if (brain.state === 'getup') {
+      goal = V(sx * 0.3 * S, 0, 0.3 * S).applyQuaternion(face).add(root.p);
+      goal.y = Math.max(root.p.y - 0.5 * S, 0.1);
+    } else if (brain.clutch && brain.clutch.side === s) {
+      const b = brain.clutch.part.body;
+      goal = brain.clutch.offset.clone().applyQuaternion(toQ(b.quaternion)).add(toV(b.position));
+    }
+    reach('upperArm' + s, 'foreArm' + s, UPPER, FORE, goal, pole, -1);
+    place('hand' + s, pose['foreArm' + s].q.clone());
+  }
+}
+
+// Push each body part towards its pose, with limited strength
+function applyMuscles(h) {
+  const state = brain.state;
+  const m = brain.muscle;
+  for (const p of parts) {
+    if (hands.some(hand => hand.part === p)) continue;
+    const t = pose[p.name], body = p.body;
+    const isLeg = /thigh|shin|foot/.test(p.name);
+    const isCore = /pelvis|abdomen|chest/.test(p.name);
+    let accel = 0, spinAccel = 0, lift = 0;
+
+    if (state === 'stand') {
+      accel = (isLeg ? 40 : isCore ? 22 : 28) * m;
+      spinAccel = 90 * m;
+      lift = m;
+    } else if (state === 'getup') {
+      const k = Math.min(1, 0.3 + brain.time);
+      accel = 45 * k; spinAccel = 90 * k; lift = k;
+    } else if (!isCore) {
+      // falling or lifted: limbs still move, the body itself is loose
+      accel = isLeg ? 9 : 16;
+      spinAccel = 30;
+      lift = 0.4;
+    }
+    if (isHeld()) { accel *= 0.4; spinAccel *= 0.6; lift *= 0.3; }
+    if (accel === 0) continue;
+
+    const want = t.p.clone().sub(toV(body.position)).multiplyScalar(14).sub(toV(body.velocity));
+    want.clampLength(0, accel * h);
+    body.velocity.x += want.x;
+    body.velocity.y += want.y + 9.82 * lift * h;
+    body.velocity.z += want.z;
+
+    const q = t.q.clone().multiply(toQ(body.quaternion).invert());
+    if (q.w < 0) q.set(-q.x, -q.y, -q.z, -q.w);
+    const s = Math.hypot(q.x, q.y, q.z);
+    const w = s > 1e-5 ? V(q.x, q.y, q.z).multiplyScalar(2 * Math.atan2(s, q.w) / s * 14) : V();
+    w.sub(toV(body.angularVelocity)).clampLength(0, spinAccel * h);
+    body.angularVelocity.x += w.x;
+    body.angularVelocity.y += w.y;
+    body.angularVelocity.z += w.z;
+  }
+}
+
+// Blocks that hit hard knock it about
+for (const p of parts) {
+  p.body.addEventListener('collide', e => {
+    const block = blocks.find(b => b.body === e.body);
+    if (!block || block.holder) return;
+    const speed = Math.abs(e.contact.getImpactVelocityAlongNormal());
+    if (speed < 1.5) return;
+    shove(p, toV(e.body.velocity).multiplyScalar(0.35));
+  });
+}
+
+// Knock a part (and a bit of the whole body) in a direction
+function shove(part, velocity) {
+  velocity.clampLength(0, 4);
+  for (const p of parts) {
+    const k = p === part ? 0.9 : /pelvis|abdomen|chest|head/.test(p.name) ? 0.35 : 0.15;
+    p.body.velocity.x += velocity.x * k;
+    p.body.velocity.y += velocity.y * k * 0.3;
+    p.body.velocity.z += velocity.z * k;
+  }
+  hurt(part, velocity.length() * 2);
+  // A really hard hit knocks it off its feet
+  if (velocity.length() >= 2.8 && (brain.state === 'stand' || brain.state === 'getup')) {
+    setState('fall');
+    brain.fallDir.copy(flat(velocity)).normalize();
+    for (const p of parts) {
+      if (!/chest|head|abdomen/.test(p.name)) continue;
+      p.body.velocity.x += velocity.x * 0.7;
+      p.body.velocity.z += velocity.z * 0.7;
+    }
   }
 }
 
 function resetRagdoll() {
   for (const hand of hands) if (hand.part) release(hand);
-  ragdollLimp = false;
   for (const p of parts) {
-    p.body.type = CANNON.Body.STATIC;
-    p.body.mass = 0;
-    p.body.updateMassProperties();
     p.body.position.copy(p.start);
     p.body.quaternion.set(0, 0, 0, 1);
     p.body.velocity.setZero();
     p.body.angularVelocity.setZero();
     p.body.aabbNeedsUpdate = true;
   }
+  brain.yaw = 0;
+  brain.muscle = 1;
+  brain.clutch = null;
+  plantFeet();
+  setState('stand');
 }
 
 // ---------- Player ----------
@@ -489,13 +799,27 @@ function moveAnchor(hand, dt) {
   a.position.set(handPos.x, handPos.y, handPos.z);
 }
 
+// A fast swing of an empty hand hits the ragdoll
+function punch(hand, dt) {
+  const now = hand.grip.position.clone(); // relative to you, so walking does not count
+  const velocity = hand.last && dt > 0 ? now.clone().sub(hand.last).divideScalar(dt) : null;
+  hand.last = now;
+  hand.cooldown = Math.max((hand.cooldown || 0) - dt, 0);
+  if (!velocity || hand.cooldown > 0 || velocity.length() < 1.8) return;
+  velocity.applyQuaternion(rig.quaternion);
+  const hit = nearestPart(hand);
+  if (!hit) return;
+  shove(hit.part, velocity.multiplyScalar(0.8));
+  buzz(hand, 1, 60);
+  hand.cooldown = 0.35;
+}
+
 function grab(hand) {
   hand.grip.updateMatrixWorld();
   const b = nearestBlock(hand);
   if (!b) {
     const hit = nearestPart(hand);
     if (!hit) return;
-    wakeRagdoll();
     moveAnchor(hand, 0);
     hand.part = hit.part;
     hand.drag = new CANNON.PointToPointConstraint(
@@ -563,6 +887,7 @@ const scale = new THREE.Vector3();
 function updateHands(time, dt) {
   for (const hand of hands) {
     if (hand.part) { moveAnchor(hand, dt); continue; }
+    if (!hand.held) punch(hand, dt);
 
     const b = hand.held;
     if (!b) {
@@ -590,6 +915,8 @@ renderer.domElement.addEventListener('webglcontextlost', () => say('Error: graph
 renderer.xr.addEventListener('sessionstart', () => say('In VR: put your headset on'));
 renderer.xr.addEventListener('sessionend', () => say('Ready'));
 
+plantFeet();
+
 // ---------- Main loop ----------
 let lastTime = 0;
 renderer.setAnimationLoop(time => {
@@ -599,7 +926,9 @@ renderer.setAnimationLoop(time => {
   updatePlayer(dt);
   updateHands(time, dt);
   if (dt > 0) {
+    think(dt);
     for (let i = 0; i < 3; i++) {
+      applyMuscles(dt / 3);
       applyJointLimits(dt / 3);
       world.step(dt / 3);
     }
