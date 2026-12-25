@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>VR Block Test</title>
+<title>VR Ragdoll Test</title>
 <style>
   body { margin:0; overflow:hidden; background:#000; font-family:sans-serif; }
   #info { position:fixed; top:10px; left:10px; color:#fff; background:rgba(0,0,0,.6); padding:10px 14px; border-radius:8px; }
@@ -17,7 +17,7 @@
 </script>
 </head>
 <body>
-<div id="info">Grip or trigger: grab and throw<br>A or X button: reset blocks<br><b id="status">Loading...</b></div>
+<div id="info">Left stick: walk &nbsp; Right stick: snap turn &nbsp; A: jump<br>Grip or trigger: grab<br>X: reset blocks &nbsp; Y: stand ragdoll up<br><b id="status">Loading...</b></div>
 <script>
   // Shows problems on screen instead of leaving it black
   const say = t => { document.getElementById('status').textContent = t; };
@@ -57,7 +57,7 @@ scene.add(grid);
 
 // ---------- Physics ----------
 const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.82, 0) });
-world.solver.iterations = 20;
+world.solver.iterations = 30;
 world.defaultContactMaterial.friction = 0.5;
 world.defaultContactMaterial.restitution = 0.15;
 
@@ -120,6 +120,280 @@ function resetBlocks() {
   }
 }
 
+// ---------- Ragdoll ----------
+const S = 1.25;                               // ragdoll size (about 2.2 m tall)
+const HOME = new THREE.Vector3(0, 0.01, -2.4); // where it stands
+const blue = new THREE.MeshLambertMaterial({ color: 0x86a8ff, emissive: 0x101830 });
+const darkBlue = new THREE.MeshStandardMaterial({ color: 0x1c2c66, roughness: 0.4 });
+const parts = [];
+const joints = [];
+const byName = {};
+let ragdollLimp = false;
+
+function capsule(group, radius, length, x, y, z, sideways) {
+  const m = new THREE.Mesh(new THREE.CapsuleGeometry(radius * S, length * S, 8, 20), blue);
+  m.position.set(x * S, y * S, z * S);
+  if (sideways) m.rotation.z = Math.PI / 2;
+  group.add(m);
+  return m;
+}
+function ball(group, radius, x, y, z, material = blue) {
+  const m = new THREE.Mesh(new THREE.SphereGeometry(radius * S, 24, 18), material);
+  m.position.set(x * S, y * S, z * S);
+  group.add(m);
+  return m;
+}
+function box(group, w, h, d) {
+  group.add(new THREE.Mesh(new THREE.BoxGeometry(w * S, h * S, d * S), blue));
+}
+
+// half = half-size of the collision box, or a number for a sphere
+function addPart(name, x, y, z, half, mass, draw) {
+  const shape = typeof half === 'number'
+    ? new CANNON.Sphere(half * S)
+    : new CANNON.Box(new CANNON.Vec3(half[0] * S, half[1] * S, half[2] * S));
+  const body = new CANNON.Body({ mass, shape, linearDamping: 0.05, angularDamping: 0.15 });
+  const start = new CANNON.Vec3(HOME.x + x * S, HOME.y + y * S, HOME.z + z * S);
+  body.position.copy(start);
+  body.type = CANNON.Body.STATIC; // holds its pose until touched
+  world.addBody(body);
+  const mesh = new THREE.Group();
+  draw(mesh);
+  scene.add(mesh);
+  const part = { name, body, mesh, start, mass, local: new CANNON.Vec3(x * S, y * S, z * S) };
+  body.addEventListener('collide', e => {
+    if (!ragdollLimp && blocks.some(b => b.body === e.body)) wakeRagdoll();
+  });
+  parts.push(part);
+  byName[name] = part;
+}
+
+// Torso: stacked rounded rings, like the reference picture
+addPart('pelvis', 0, 0.98, 0, [0.15, 0.08, 0.10], 11, g => {
+  capsule(g, 0.085, 0.12, 0, 0, 0, true);
+});
+addPart('abdomen', 0, 1.155, 0, [0.14, 0.08, 0.09], 9, g => {
+  capsule(g, 0.053, 0.18, 0, -0.04, 0, true).scale.z = 1;
+  capsule(g, 0.056, 0.19, 0, 0.042, 0, true);
+});
+addPart('chest', 0, 1.375, 0, [0.17, 0.125, 0.11], 15, g => {
+  capsule(g, 0.065, 0.18, 0, -0.075, 0, true);
+  capsule(g, 0.085, 0.20, 0, 0.02, 0, true);
+  capsule(g, 0.06, 0.22, 0, 0.07, 0, true);
+  capsule(g, 0.045, 0.05, 0, 0.135, 0, false); // neck
+});
+addPart('head', 0, 1.66, 0, 0.12, 5, g => {
+  ball(g, 0.12, 0, 0, 0);
+  ball(g, 0.016, -0.043, 0.015, 0.11, darkBlue);
+  ball(g, 0.016, 0.043, 0.015, 0.11, darkBlue);
+});
+
+for (const [side, sx] of [['L', 1], ['R', -1]]) {
+  addPart('upperArm' + side, sx * 0.245, 1.29, 0, [0.05, 0.135, 0.05], 3, g => {
+    ball(g, 0.072, 0, 0.13, 0);
+    capsule(g, 0.053, 0.19, 0, 0, 0);
+  });
+  addPart('foreArm' + side, sx * 0.245, 0.99, 0, [0.043, 0.135, 0.043], 2, g => {
+    capsule(g, 0.045, 0.20, 0, 0, 0);
+  });
+  addPart('hand' + side, sx * 0.245, 0.77, 0, [0.025, 0.06, 0.045], 1, g => {
+    box(g, 0.05, 0.12, 0.09);
+    capsule(g, 0.016, 0.04, -sx * 0.01, 0.01, 0.055);
+  });
+  addPart('thigh' + side, sx * 0.095, 0.70, 0, [0.07, 0.195, 0.07], 8, g => {
+    capsule(g, 0.078, 0.26, 0, -0.005, 0);
+  });
+  addPart('shin' + side, sx * 0.095, 0.285, 0, [0.055, 0.19, 0.055], 5, g => {
+    capsule(g, 0.06, 0.28, 0, 0, 0);
+  });
+  addPart('foot' + side, sx * 0.095, 0.045, 0.045, [0.055, 0.04, 0.12], 2, g => {
+    box(g, 0.11, 0.08, 0.24);
+  });
+}
+
+// Joints. Angles are in radians. The ragdoll faces +z.
+function addJoint(a, b, x, y, z, limit) {
+  const A = byName[a], B = byName[b];
+  const pivot = new CANNON.Vec3(x * S, y * S, z * S);
+  const c = new CANNON.PointToPointConstraint(
+    A.body, pivot.vsub(A.local), B.body, pivot.vsub(B.local));
+  c.collideConnected = false;
+  world.addConstraint(c);
+  joints.push({ parent: A.body, child: B.body, limit });
+}
+const hinge = (min, max) => ({ hinge: true, min, max });
+const socket = (rest, center, cone, twist) => ({
+  rest: new THREE.Vector3(...rest), center: new THREE.Vector3(...center).normalize(), cone, twist
+});
+const UP = [0, 1, 0], DOWN = [0, -1, 0];
+
+addJoint('pelvis', 'abdomen', 0, 1.07, 0, socket(UP, UP, 0.35, 0.3));
+addJoint('abdomen', 'chest', 0, 1.245, 0, socket(UP, UP, 0.35, 0.3));
+addJoint('chest', 'head', 0, 1.52, 0, socket(UP, UP, 0.6, 0.9));
+for (const [side, sx] of [['L', 1], ['R', -1]]) {
+  addJoint('chest', 'upperArm' + side, sx * 0.23, 1.43, 0, socket(DOWN, [sx * 0.6, -0.3, 0.74], 1.8, 0.9));
+  addJoint('upperArm' + side, 'foreArm' + side, sx * 0.245, 1.14, 0, hinge(-2.4, 0));     // elbow
+  addJoint('foreArm' + side, 'hand' + side, sx * 0.245, 0.84, 0, socket(DOWN, DOWN, 0.8, 0.5));
+  addJoint('pelvis', 'thigh' + side, sx * 0.095, 0.90, 0, socket(DOWN, [sx * 0.25, -0.8, 0.55], 1.15, 0.5));
+  addJoint('thigh' + side, 'shin' + side, sx * 0.095, 0.49, 0, hinge(0, 2.4));            // knee
+  addJoint('shin' + side, 'foot' + side, sx * 0.095, 0.09, 0, hinge(-0.45, 0.7));         // ankle
+}
+
+// ----- Joint limits -----
+const qp = new THREE.Quaternion(), qc = new THREE.Quaternion(), qrel = new THREE.Quaternion();
+const qtwist = new THREE.Quaternion(), qswing = new THREE.Quaternion(), qtarget = new THREE.Quaternion();
+const qfix = new THREE.Quaternion();
+const dir = new THREE.Vector3(), turnAxis = new THREE.Vector3(), Y = new THREE.Vector3(0, 1, 0), X = new THREE.Vector3(1, 0, 0);
+const axis = new CANNON.Vec3(), ip = new CANNON.Vec3(), ic = new CANNON.Vec3(), rel = new CANNON.Vec3();
+
+const clamp = THREE.MathUtils.clamp;
+
+// The rotation closest to qrel that the joint allows
+function allowedRotation(limit) {
+  const a = limit.hinge ? X : Y;
+  const proj = qrel.x * a.x + qrel.y * a.y + qrel.z * a.z;
+  qtwist.set(a.x * proj, a.y * proj, a.z * proj, qrel.w);
+  if (qtwist.lengthSq() < 1e-8) qtwist.identity(); else qtwist.normalize();
+  let angle = 2 * Math.atan2(proj, qrel.w);
+  if (angle > Math.PI) angle -= 2 * Math.PI;
+  if (angle < -Math.PI) angle += 2 * Math.PI;
+
+  if (limit.hinge) return qtarget.setFromAxisAngle(a, clamp(angle, limit.min, limit.max));
+
+  qswing.copy(qrel).multiply(qtwist.invert());
+  dir.copy(limit.rest).applyQuaternion(qswing);
+  const off = dir.angleTo(limit.center);
+  if (off > limit.cone) {
+    turnAxis.crossVectors(dir, limit.center).normalize();
+    qswing.premultiply(qfix.setFromAxisAngle(turnAxis, off - limit.cone));
+  }
+  qtwist.setFromAxisAngle(a, clamp(angle, -limit.twist, limit.twist));
+  return qtarget.copy(qswing).multiply(qtwist);
+}
+
+// Spin the two bodies relative to each other by "amount" around axis
+function spin(j, amount) {
+  j.child.invInertiaWorld.vmult(axis, ic);
+  j.parent.invInertiaWorld.vmult(axis, ip);
+  const k = axis.dot(ic) + axis.dot(ip);
+  if (k <= 0) return;
+  const impulse = amount / k;
+  j.child.angularVelocity.addScaledVector(impulse, ic, j.child.angularVelocity);
+  j.parent.angularVelocity.addScaledVector(-impulse, ip, j.parent.angularVelocity);
+}
+
+function applyJointLimits(h) {
+  if (!ragdollLimp) return;
+  for (const { body } of parts) body.updateInertiaWorld(true);
+  for (let pass = 0; pass < 4; pass++) {
+    for (const j of joints) {
+      qp.copy(j.parent.quaternion);
+      qc.copy(j.child.quaternion);
+      qrel.copy(qp).invert().multiply(qc);
+
+      // A little stiffness so it does not flail like string
+      j.child.angularVelocity.vsub(j.parent.angularVelocity, rel);
+      const speed = rel.length();
+      if (pass === 0 && speed > 1e-4) {
+        rel.scale(1 / speed, axis);
+        spin(j, -speed * 0.04);
+      }
+
+      allowedRotation(j.limit);
+      qfix.copy(qtarget).multiply(qrel.invert()); // how to get back in range
+      if (qfix.w < 0) qfix.set(-qfix.x, -qfix.y, -qfix.z, -qfix.w);
+      const s = Math.hypot(qfix.x, qfix.y, qfix.z);
+      const error = 2 * Math.atan2(s, qfix.w);
+      if (error < 0.01) continue;
+      dir.set(qfix.x / s, qfix.y / s, qfix.z / s).applyQuaternion(qp);
+      axis.set(dir.x, dir.y, dir.z);
+      j.child.angularVelocity.vsub(j.parent.angularVelocity, rel);
+      const wanted = Math.min(error * 0.2 / h, 8);
+      const have = rel.dot(axis);
+      if (have < wanted) spin(j, wanted - have);
+    }
+  }
+}
+
+function wakeRagdoll() {
+  if (ragdollLimp) return;
+  ragdollLimp = true;
+  for (const p of parts) {
+    p.body.type = CANNON.Body.DYNAMIC;
+    p.body.mass = p.mass;
+    p.body.updateMassProperties();
+    p.body.wakeUp();
+  }
+}
+
+function resetRagdoll() {
+  for (const hand of hands) if (hand.part) release(hand);
+  ragdollLimp = false;
+  for (const p of parts) {
+    p.body.type = CANNON.Body.STATIC;
+    p.body.mass = 0;
+    p.body.updateMassProperties();
+    p.body.position.copy(p.start);
+    p.body.quaternion.set(0, 0, 0, 1);
+    p.body.velocity.setZero();
+    p.body.angularVelocity.setZero();
+    p.body.aabbNeedsUpdate = true;
+  }
+}
+
+// ---------- Player ----------
+// Moving the rig moves you and your hands together
+const rig = new THREE.Group();
+rig.add(camera);
+scene.add(rig);
+let jumpSpeed = 0;
+let turnReady = true;
+const head = new THREE.Vector3(), forward = new THREE.Vector3(), right = new THREE.Vector3(), step = new THREE.Vector3();
+
+const stick = v => Math.abs(v || 0) > 0.15 ? v : 0; // ignore stick drift
+
+function updatePlayer(dt) {
+  for (const hand of hands) {
+    const pad = hand.source?.gamepad;
+    if (!pad) continue;
+    const x = stick(pad.axes[2]), y = stick(pad.axes[3]);
+    const low = !!pad.buttons[4]?.pressed, high = !!pad.buttons[5]?.pressed; // A/X and B/Y
+
+    if (hand.source.handedness === 'left') {
+      // Walk in the direction you are looking
+      camera.getWorldDirection(forward);
+      forward.y = 0;
+      forward.normalize();
+      right.set(-forward.z, 0, forward.x);
+      step.set(0, 0, 0).addScaledVector(forward, -y).addScaledVector(right, x);
+      if (step.length() > 1) step.normalize();
+      rig.position.addScaledVector(step, 2.2 * dt);
+      if (low && !hand.lowDown) resetBlocks();
+      if (high && !hand.highDown) resetRagdoll();
+    } else {
+      // Snap turn 45 degrees around your head
+      if (turnReady && Math.abs(x) > 0.7) {
+        turnReady = false;
+        const angle = -Math.sign(x) * Math.PI / 4;
+        camera.getWorldPosition(head);
+        head.y = rig.position.y;
+        rig.position.sub(head).applyAxisAngle(Y, angle).add(head);
+        rig.rotation.y += angle;
+      } else if (Math.abs(pad.axes[2] || 0) < 0.3) {
+        turnReady = true;
+      }
+      if (low && !hand.lowDown && rig.position.y === 0) jumpSpeed = 3.8;
+    }
+    hand.lowDown = low;
+    hand.highDown = high;
+  }
+
+  jumpSpeed -= 9.82 * dt;
+  rig.position.y = Math.max(rig.position.y + jumpSpeed * dt, 0);
+  if (rig.position.y === 0) jumpSpeed = 0;
+  rig.updateMatrixWorld(true);
+}
+
 // ---------- Controllers ----------
 const hands = [];
 
@@ -130,20 +404,26 @@ for (let i = 0; i < 2; i++) {
     new THREE.MeshLambertMaterial({ color: 0x222222 })
   );
   grip.add(model);
-  scene.add(grip);
+  rig.add(grip);
 
-  const hand = { grip, model, held: null, offset: new THREE.Matrix4(), history: [], buttons: new Set(), source: null, resetDown: false };
+  // An invisible physics point that drags ragdoll parts
+  const anchor = new CANNON.Body({ type: CANNON.Body.KINEMATIC });
+  anchor.collisionFilterMask = 0;
+  world.addBody(anchor);
+
+  const hand = { grip, model, held: null, offset: new THREE.Matrix4(), history: [], buttons: new Set(), source: null,
+    anchor, part: null, drag: null, lowDown: false, highDown: false };
   hands.push(hand);
 
   const controller = renderer.xr.getController(i);
-  scene.add(controller);
+  rig.add(controller);
   controller.addEventListener('connected', e => { hand.source = e.data; });
   controller.addEventListener('disconnected', () => { hand.source = null; hand.buttons.clear(); release(hand); });
 
   for (const name of ['select', 'squeeze']) {
     controller.addEventListener(name + 'start', () => {
       hand.buttons.add(name);
-      if (!hand.held) grab(hand);
+      if (!hand.held && !hand.part) grab(hand);
     });
     controller.addEventListener(name + 'end', () => {
       hand.buttons.delete(name);
@@ -176,9 +456,55 @@ function buzz(hand, strength, ms) {
   hand.source?.gamepad?.hapticActuators?.[0]?.pulse(strength, ms);
 }
 
+// Closest ragdoll part to the hand, and the point on it to hold
+function nearestPart(hand) {
+  hand.grip.getWorldPosition(handPos);
+  let best = null, bestDist = 0.12;
+  for (const p of parts) {
+    const shape = p.body.shapes[0];
+    p.mesh.position.copy(p.body.position);
+    p.mesh.quaternion.copy(p.body.quaternion);
+    p.mesh.updateMatrixWorld(true);
+    local.copy(handPos);
+    p.mesh.worldToLocal(local);
+    if (shape.radius && shape.type === CANNON.Shape.types.SPHERE) {
+      local.clampLength(0, shape.radius);
+    } else {
+      const h = shape.halfExtents;
+      local.set(clamp(local.x, -h.x, h.x), clamp(local.y, -h.y, h.y), clamp(local.z, -h.z, h.z));
+    }
+    const point = local.clone();
+    p.mesh.localToWorld(local);
+    const d = local.distanceTo(handPos);
+    if (d < bestDist) { best = { part: p, point }; bestDist = d; }
+  }
+  return best;
+}
+
+function moveAnchor(hand, dt) {
+  hand.grip.getWorldPosition(handPos);
+  const a = hand.anchor;
+  if (dt > 0) a.velocity.set((handPos.x - a.position.x) / dt, (handPos.y - a.position.y) / dt, (handPos.z - a.position.z) / dt);
+  else a.velocity.setZero();
+  a.position.set(handPos.x, handPos.y, handPos.z);
+}
+
 function grab(hand) {
+  hand.grip.updateMatrixWorld();
   const b = nearestBlock(hand);
-  if (!b) return;
+  if (!b) {
+    const hit = nearestPart(hand);
+    if (!hit) return;
+    wakeRagdoll();
+    moveAnchor(hand, 0);
+    hand.part = hit.part;
+    hand.drag = new CANNON.PointToPointConstraint(
+      hit.part.body, new CANNON.Vec3(hit.point.x, hit.point.y, hit.point.z),
+      hand.anchor, new CANNON.Vec3(), 2500); // strength of your grip
+    world.addConstraint(hand.drag);
+    buzz(hand, 0.8, 50);
+    return;
+  }
   hand.held = b;
   b.holder = hand;
   hand.history.length = 0;
@@ -194,6 +520,11 @@ function grab(hand) {
 }
 
 function release(hand) {
+  if (hand.drag) {
+    world.removeConstraint(hand.drag); // the part keeps its speed, so you can throw it
+    hand.drag = null;
+    hand.part = null;
+  }
   const b = hand.held;
   if (!b) return;
   hand.held = null;
@@ -231,15 +562,12 @@ const scale = new THREE.Vector3();
 
 function updateHands(time, dt) {
   for (const hand of hands) {
-    // A (right) or X (left) resets
-    const pressed = !!hand.source?.gamepad?.buttons[4]?.pressed;
-    if (pressed && !hand.resetDown) resetBlocks();
-    hand.resetDown = pressed;
+    if (hand.part) { moveAnchor(hand, dt); continue; }
 
     const b = hand.held;
     if (!b) {
       // Glow green when a block is in reach
-      hand.model.material.color.set(nearestBlock(hand) ? 0x33ff66 : 0x222222);
+      hand.model.material.color.set(nearestBlock(hand) || nearestPart(hand) ? 0x33ff66 : 0x222222);
       continue;
     }
     hand.grip.updateMatrixWorld();
@@ -268,8 +596,19 @@ renderer.setAnimationLoop(time => {
   const dt = Math.min((time - lastTime) / 1000, 0.05);
   lastTime = time;
 
+  updatePlayer(dt);
   updateHands(time, dt);
-  if (dt > 0) world.step(dt / 2), world.step(dt / 2);
+  if (dt > 0) {
+    for (let i = 0; i < 3; i++) {
+      applyJointLimits(dt / 3);
+      world.step(dt / 3);
+    }
+  }
+  for (const p of parts) {
+    p.mesh.position.copy(p.body.position);
+    p.mesh.quaternion.copy(p.body.quaternion);
+  }
+  if (parts.some(p => p.body.position.y < -2 || p.body.position.length() > 20)) resetRagdoll();
 
   for (const b of blocks) {
     b.mesh.position.copy(b.body.position);
