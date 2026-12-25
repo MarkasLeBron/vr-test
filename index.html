@@ -17,7 +17,7 @@
 </script>
 </head>
 <body>
-<div id="info">Left stick: walk &nbsp; Right stick: snap turn &nbsp; A: jump<br>Tool gun: hold Grip at your right hip, Trigger to shoot<br>Other hand: point at the menu and pull Trigger to choose<br>Grip: grab things &nbsp; Trigger: grab, or pull from range<br>X: clear everything &nbsp; Y: stand ragdolls up<br>Click left stick: options<br><b id="status">Loading...</b></div>
+<div id="info">Left stick: walk &nbsp; Right stick: snap turn &nbsp; A: jump<br>Tool gun: hold Grip at your right hip, Trigger to shoot, right stick up/down rotates<br>Gravity gun: hold Grip at your left hip, Trigger to grab, Trigger again to launch<br>Other hand: point at the menu and pull Trigger to choose<br>Grip: grab things &nbsp; Trigger: grab, or pull from range<br>X: clear everything &nbsp; Y: stand ragdolls up<br>Click left stick: options<br><b id="status">Loading...</b></div>
 <script>
   // Shows problems on screen instead of leaving it black
   const say = t => { document.getElementById('status').textContent = t; };
@@ -90,6 +90,10 @@ const SOUNDS = {
   grab:    { wave: 'sine', from: 240, to: 180, time: 0.07, volume: 0.3 },
   jump:    { wave: 'sine', from: 160, to: 330, time: 0.14, volume: 0.2 },
   step:    { wave: 'noise', from: 500, to: 200, time: 0.08, volume: 0.18 },
+  freeze:  { wave: 'sine', from: 1500, to: 700, time: 0.2, volume: 0.2 },
+  weld:    { wave: 'sawtooth', from: 90, to: 260, time: 0.3, volume: 0.2 },
+  gravity: { wave: 'sine', from: 90, to: 240, time: 0.3, volume: 0.4 },
+  launch:  { wave: 'sawtooth', from: 320, to: 40, time: 0.3, volume: 0.35 },
   thud:    { wave: 'noise', from: 900, to: 100, time: 0.18, volume: 0.7 }
 };
 
@@ -689,6 +693,7 @@ function shove(part, velocity) {
   }
   hurt(part, velocity.length() * 2);
   // A really hard hit knocks it off its feet
+  if (ragdoll.frozen) return;
   if (velocity.length() >= 2.8 && (brain.state === 'stand' || brain.state === 'getup')) {
     setState('fall');
     brain.fallDir.copy(flat(velocity)).normalize();
@@ -701,6 +706,7 @@ function shove(part, velocity) {
 }
 
 function reset() {
+  if (ragdoll.frozen) setFrozen(false);
   for (const hand of hands) if (hand.part && parts.includes(hand.part)) release(hand);
   for (const p of parts) {
     p.body.position.copy(p.start);
@@ -716,7 +722,21 @@ function reset() {
   setState('stand');
 }
 
+function setFrozen(on) {
+  ragdoll.frozen = on;
+  for (const p of parts) {
+    p.body.type = on ? CANNON.Body.STATIC : CANNON.Body.DYNAMIC;
+    p.body.mass = on ? 0 : p.mass;
+    p.body.updateMassProperties();
+    p.body.velocity.setZero();
+    p.body.angularVelocity.setZero();
+  }
+  blue.emissive.set(on ? 0x2a6a80 : 0x101830);
+  if (!on) { setState('fall'); }
+}
+
 function remove() {
+  for (const p of parts) forget(p.body);
   for (const hand of hands) if (hand.part && parts.includes(hand.part)) release(hand);
   for (const c of constraints) world.removeConstraint(c);
   for (const p of parts) {
@@ -729,7 +749,7 @@ function remove() {
 }
 
 plantFeet();
-const ragdoll = { parts, brain, think, applyMuscles, applyJointLimits, shove, reset, remove };
+const ragdoll = { parts, brain, think, applyMuscles, applyJointLimits, shove, reset, remove, setFrozen, frozen: false };
 for (const p of parts) p.ragdoll = ragdoll;
 return ragdoll;
 }
@@ -798,7 +818,69 @@ function addProp(kind, position, yaw) {
   if (props.length > MAX_PROPS) removeProp(props[0]);
 }
 
+// ---------- Freeze, weld and undo ----------
+const welds = [];
+const undoStack = [];
+let weldFirst = null; // the first thing picked for a weld
+const remember = undo => { undoStack.push(undo); if (undoStack.length > 60) undoStack.shift(); };
+
+function undoLast() {
+  while (undoStack.length) if (undoStack.pop()()) return true; // skip things already gone
+  return false;
+}
+
+const exists = body => world.bodies.includes(body);
+
+function weld(a, b) {
+  const c = new CANNON.LockConstraint(a, b);
+  c.collideConnected = false;
+  world.addConstraint(c);
+  const w = { a, b, c };
+  welds.push(w);
+  return w;
+}
+
+function unweld(w) {
+  const i = welds.indexOf(w);
+  if (i < 0) return false;
+  world.removeConstraint(w.c);
+  welds.splice(i, 1);
+  return true;
+}
+
+// A body is leaving the world: drop anything attached to it
+function forget(body) {
+  for (const w of [...welds]) if (w.a === body || w.b === body) unweld(w);
+  if (weldFirst?.body === body) weldFirst = null;
+  if (carried?.prop?.body === body || carried?.part?.body === body) dropCarried();
+}
+
+function setFrozen(prop, on) {
+  prop.frozen = on;
+  prop.body.type = on ? CANNON.Body.STATIC : CANNON.Body.DYNAMIC;
+  prop.body.mass = on ? 0 : prop.mass;
+  prop.body.updateMassProperties();
+  prop.body.velocity.setZero();
+  prop.body.angularVelocity.setZero();
+  prop.mesh.traverse(o => o.material?.emissive.set(on ? 0x17505f : 0x000000));
+}
+
+// Works for both a prop and a ragdoll
+function toggleFreeze(hit) {
+  const thing = hit.prop || hit.part.ragdoll;
+  const apply = on => hit.prop ? setFrozen(thing, on) : thing.setFrozen(on);
+  const on = !thing.frozen;
+  if (carried && (carried.prop === thing || carried.part?.ragdoll === thing)) dropCarried();
+  apply(on);
+  remember(() => {
+    if (!(hit.prop ? props.includes(thing) : ragdolls.includes(thing))) return false;
+    apply(!on);
+    return true;
+  });
+}
+
 function removeProp(prop) {
+  forget(prop.body);
   if (prop.holder) release(prop.holder);
   world.removeBody(prop.body);
   scene.remove(prop.mesh);
@@ -814,6 +896,7 @@ function removeRagdoll(r) {
 function clearAll() {
   while (props.length) removeProp(props[0]);
   while (ragdolls.length) removeRagdoll(ragdolls[0]);
+  undoStack.length = 0;
 }
 
 // ---------- Player ----------
@@ -846,6 +929,7 @@ const stick = v => Math.abs(v || 0) > 0.15 ? v : 0; // ignore stick drift
 
 const TURN_SPEEDS = { slow: 1.2, medium: 2, fast: 3 }; // radians per second
 let turning = 0;
+let spinHeld = false;
 
 // Turn the world around your head, not around the middle of your room
 function turnRig(angle) {
@@ -895,6 +979,12 @@ function updatePlayer(dt) {
         turnReady = true;
       }
       if (low && !hand.lowDown) wantJump = true;
+      const up = pad.axes[3] || 0;
+      if (gunHand && !spinHeld && Math.abs(up) > 0.7 && Math.abs(x) < 0.4) {
+        spinHeld = true;
+        spawnTurn += -Math.sign(up) * Math.PI / 4;
+        buzz(hand, 0.2, 15);
+      } else if (Math.abs(up) < 0.3) spinHeld = false;
     }
     hand.lowDown = low;
     hand.highDown = high;
@@ -1063,7 +1153,7 @@ function setupHand(hand, handedness) {
 }
 
 function removeHand(hand) {
-  if (hand.gun) holsterGun();
+  if (hand.gun === 'tool') holsterGun(); else if (hand.gun === 'grav') holsterGrav();
   if (hand.model) rig.remove(hand.model.root);
   for (const body of hand.colliders) world.removeBody(body);
   hand.model = null;
@@ -1105,20 +1195,21 @@ for (let i = 0; i < 2; i++) {
         const option = optionsHit(hand);
         if (option) return chooseOption(hand, option.row);
       }
-      if (hand.gun) { if (trigger) shoot(hand); return; }
       if (trigger) {
         const hit = menuHit(hand);
         if (hit) return choose(hand, hit.id);
       }
+      if (hand.gun) { if (trigger) (hand.gun === 'tool' ? shoot : gravTrigger)(hand); return; }
       if (hand.held || hand.part) return;
       if (!trigger && !gunHand && hand.model && nearHolster(hand)) return drawGun(hand);
+      if (!trigger && !gravHand && hand.model && nearHolster(hand, gravHolster)) return drawGrav(hand);
       grab(hand, trigger);
     });
     controller.addEventListener(name + 'end', () => {
       hand.buttons.delete(name);
       // Letting go of the grip sends the gun straight back to your hip
       if (hand.gun) {
-        if (name === 'squeeze') { holsterGun(); buzz(hand, 0.4, 40); play('holster'); }
+        if (name === 'squeeze') { (hand.gun === 'tool' ? holsterGun : holsterGrav)(); buzz(hand, 0.4, 40); play('holster'); }
         return;
       }
       if (hand.buttons.size === 0) release(hand);
@@ -1229,6 +1320,8 @@ function grab(hand, trigger) {
 }
 
 function holdPart(hand, hit, from) {
+  if (hit.part.ragdoll.frozen) hit.part.ragdoll.setFrozen(false);
+  if (carried?.part === hit.part) dropCarried();
   hand.pull = from ? 0 : 1;
   hand.pullFrom = from;
   hand.anchor.velocity.setZero();
@@ -1245,6 +1338,8 @@ function holdPart(hand, hit, from) {
 }
 
 function holdProp(hand, b, fromRange) {
+  if (carried?.prop === b) dropCarried();
+  if (b.frozen) setFrozen(b, false);
   hand.held = b;
   b.holder = hand;
   hand.history.length = 0;
@@ -1361,7 +1456,7 @@ function holsterGun() {
 
 function drawGun(hand) {
   gunHand = hand;
-  hand.gun = true;
+  hand.gun = 'tool';
   hand.model.root.add(gun);
   // Sits in the palm, inside the curled fingers
   gun.position.set(hand.model.side * 0.027, 0, -0.03);
@@ -1371,7 +1466,7 @@ function drawGun(hand) {
   play('draw');
 }
 
-const nearHolster = hand => hand.grip.getWorldPosition(V()).distanceTo(holster.getWorldPosition(V())) < 0.2;
+const nearHolster = (hand, at = holster) => hand.grip.getWorldPosition(V()).distanceTo(at.getWorldPosition(V())) < 0.2;
 
 function updateHolster(dt) {
   // Your hips follow your head, but only after you turn a fair way
@@ -1383,44 +1478,52 @@ function updateHolster(dt) {
   const offset = V(0.23, 0, 0.02).applyQuaternion(yawQ(bodyYaw));
   holster.position.set(camera.position.x + offset.x, Math.max(camera.position.y * 0.56, 0.35), camera.position.z + offset.z);
   holster.rotation.y = bodyYaw;
-  let ready = false;
+  const other = V(-0.23, 0, 0.02).applyQuaternion(yawQ(bodyYaw));
+  gravHolster.position.set(camera.position.x + other.x, holster.position.y, camera.position.z + other.z);
+  gravHolster.rotation.y = bodyYaw;
+  let ready = false, gravReady = false;
   for (const hand of hands) {
-    const near = !gunHand && !!hand.model && nearHolster(hand);
-    if (near && !hand.atHip) buzz(hand, 0.3, 25);
-    hand.atHip = near;
-    ready = ready || near;
+    const free = !!hand.model && !hand.gun;
+    const tool = free && !gunHand && nearHolster(hand);
+    const grav = free && !gravHand && nearHolster(hand, gravHolster);
+    if ((tool || grav) && !hand.atHip) buzz(hand, 0.3, 25);
+    hand.atHip = tool || grav;
+    ready = ready || tool;
+    gravReady = gravReady || grav;
   }
   leather.emissive.set(ready ? 0x1f6b2a : 0x000000);
+  gravLeather.emissive.set(gravReady ? 0x1f6b2a : 0x000000);
 }
 
 // ---------- Spawn menu ----------
 const ITEMS = [
   ['block', 'Block'], ['crate', 'Crate'], ['ball', 'Ball'], ['barrel', 'Barrel'], ['plank', 'Plank'],
-  ['table', 'Table'], ['pyramid', 'Pyramid'], ['ragdoll', 'Ragdoll'], ['remove', 'Remover'], ['clear', 'Clear all'], ['options', 'Options']
+  ['table', 'Table'], ['pyramid', 'Pyramid'], ['ragdoll', 'Ragdoll'], ['remove', 'Remover'], ['freeze', 'Freeze'], ['weld', 'Weld'],
+  ['unweld', 'Unweld'], ['undo', 'Undo'], ['clear', 'Clear all'], ['options', 'Options']
 ];
 let selected = 'block', hovered = null, menuSnap = true;
 const canvas = document.createElement('canvas');
-canvas.width = 512; canvas.height = 698;
+canvas.width = 760; canvas.height = 698;
 const pen = canvas.getContext('2d');
 const menuTexture = new THREE.CanvasTexture(canvas);
 menuTexture.colorSpace = THREE.SRGBColorSpace;
-const menu = new THREE.Mesh(new THREE.PlaneGeometry(0.256, 0.349),
+const menu = new THREE.Mesh(new THREE.PlaneGeometry(0.36, 0.33),
   new THREE.MeshBasicMaterial({ map: menuTexture, transparent: true }));
 menu.visible = false;
 scene.add(menu);
 
 function drawMenu() {
-  pen.clearRect(0, 0, 512, 698);
+  pen.clearRect(0, 0, 760, 698);
   pen.fillStyle = 'rgba(12,18,30,0.92)';
-  pen.fillRect(0, 0, 512, 698);
+  pen.fillRect(0, 0, 760, 698);
   pen.textAlign = 'center';
   pen.textBaseline = 'middle';
   pen.fillStyle = '#35d6ff';
   pen.font = 'bold 44px sans-serif';
-  pen.fillText('TOOL GUN', 256, 50);
+  pen.fillText('TOOL GUN', 380, 50);
   pen.font = 'bold 32px sans-serif';
   ITEMS.forEach(([id, label], i) => {
-    const x = 16 + (i % 2) * 248, y = 100 + Math.floor(i / 2) * 98;
+    const x = 16 + (i % 3) * 248, y = 100 + Math.floor(i / 3) * 98;
     pen.fillStyle = id === selected ? '#35d6ff' : id === hovered ? '#3a4a6a' : '#1f2a40';
     pen.fillRect(x, y, 232, 86);
     pen.fillStyle = id === selected ? '#06121c' : '#ffffff';
@@ -1440,18 +1543,22 @@ function menuHit(hand) {
   raycaster.set(from, aim);
   const hit = raycaster.intersectObject(menu)[0];
   if (!hit) return null;
-  const px = hit.uv.x * 512, py = (1 - hit.uv.y) * 698;
+  const px = hit.uv.x * 760, py = (1 - hit.uv.y) * 698;
   const col = Math.floor((px - 16) / 248), row = Math.floor((py - 100) / 98);
-  const inside = col >= 0 && col < 2 && row >= 0 && row < 6;
-  return { distance: hit.distance, id: inside ? ITEMS[row * 2 + col]?.[0] : null };
+  const inside = col >= 0 && col < 3 && row >= 0 && row < 6;
+  return { distance: hit.distance, id: inside ? ITEMS[row * 3 + col]?.[0] : null };
 }
 
 function choose(hand, id) {
   if (!id) return;
-  if (id === 'clear') clearAll(); else if (id === 'options') toggleOptions(); else selected = id;
+  if (id === 'clear') clearAll();
+  else if (id === 'options') toggleOptions();
+  else if (id === 'undo') undoLast();
+  else { selected = id; weldFirst = null; }
   buzz(hand, 0.5, 30);
   play('click');
   drawMenu();
+  drawScreen();
 }
 
 function updateMenu(dt) {
@@ -1470,6 +1577,210 @@ function updateMenu(dt) {
     drawMenu();
     if (pointing) { buzz(pointing, 0.15, 10); play('hover'); }
   }
+}
+
+// ---------- Screen on the back of the tool gun ----------
+const screenCanvas = document.createElement('canvas');
+screenCanvas.width = 176; screenCanvas.height = 112;
+const lcd = screenCanvas.getContext('2d');
+const screenTexture = new THREE.CanvasTexture(screenCanvas);
+screenTexture.colorSpace = THREE.SRGBColorSpace;
+gunPiece(new THREE.PlaneGeometry(0.044, 0.028), new THREE.MeshBasicMaterial({ map: screenTexture }), 0, 0.069, 0.0715);
+function drawScreen() {
+  lcd.fillStyle = '#06121c';
+  lcd.fillRect(0, 0, 176, 112);
+  lcd.fillStyle = '#35d6ff';
+  lcd.textAlign = 'center';
+  lcd.textBaseline = 'middle';
+  lcd.font = 'bold 34px sans-serif';
+  lcd.fillText(ITEMS.find(i => i[0] === selected)[1], 88, 56);
+  screenTexture.needsUpdate = true;
+}
+drawScreen();
+
+// ---------- Aim preview ----------
+const outline = color => {
+  const o = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1)),
+    new THREE.LineBasicMaterial({ color }));
+  o.visible = false;
+  scene.add(o);
+  return o;
+};
+const preview = outline(0x35d6ff), weldMark = outline(0xffd23b), gravMark = outline(0xff9a2e);
+const aimLine = new THREE.Line(new THREE.BufferGeometry().setFromPoints([V(), V(0, 0, -1)]),
+  new THREE.LineBasicMaterial({ color: 0x35d6ff, transparent: true, opacity: 0.35 }));
+muzzle.add(aimLine);
+aimLine.visible = false;
+
+function frame(box, center, quaternion, half) {
+  box.position.copy(center);
+  box.quaternion.copy(quaternion);
+  box.scale.set(half.x * 2 + 0.02, half.y * 2 + 0.02, half.z * 2 + 0.02);
+  box.visible = true;
+}
+const frameTarget = (box, hit) => {
+  const body = (hit.prop || hit.part).body, s = body.shapes[0];
+  frame(box, body.position, body.quaternion, hit.prop?.half || s.halfExtents || V(s.radius, s.radius, s.radius));
+};
+
+function updatePreview() {
+  preview.visible = aimLine.visible = false;
+  weldMark.visible = !!weldFirst && !!gunHand;
+  if (weldMark.visible) frame(weldMark, weldFirst.body.position, weldFirst.body.quaternion, weldFirst.half);
+  if (!gunHand || hands.some(h => h !== gunHand && menuHit(h))) return;
+  gun.updateWorldMatrix(true, true);
+  const from = muzzle.getWorldPosition(V());
+  const aim = V(0, 0, -1).applyQuaternion(muzzle.getWorldQuaternion(new THREE.Quaternion()));
+  const hit = raycast(from, aim, 30);
+  aimLine.visible = true;
+  aimLine.scale.z = hit ? hit.distance : 5;
+  if (['remove', 'freeze', 'weld', 'unweld'].includes(selected)) {
+    if (hit && (hit.prop || hit.part)) frameTarget(preview, hit);
+  } else {
+    const spot = placement(selected, hit, hit ? hit.world : from.clone().addScaledVector(aim, 5));
+    if (spot.clear) frame(preview, spot.center, yawQ(spot.yaw), halfOf(selected));
+  }
+}
+
+// ---------- Gravity gun ----------
+const gravGun = new THREE.Group();
+const orange = new THREE.MeshBasicMaterial({ color: 0xff9a2e });
+function gravPiece(geometry, material, x, y, z, rx = 0) {
+  const m = new THREE.Mesh(geometry, material);
+  m.position.set(x, y, z);
+  m.rotation.x = rx;
+  gravGun.add(m);
+  return m;
+}
+gravPiece(new RoundedBoxGeometry(0.023, 0.11, 0.028, 3, 0.008), black, 0, -0.012, 0);     // handle
+gravPiece(new RoundedBoxGeometry(0.064, 0.06, 0.15, 3, 0.02), black, 0, 0.072, -0.01);    // body
+const core = gravPiece(new THREE.SphereGeometry(0.02, 16, 12), orange, 0, 0.072, -0.11);
+for (const [x, y] of [[0, 0.04], [-0.036, -0.022], [0.036, -0.022]]) {                    // three prongs
+  gravPiece(new THREE.BoxGeometry(0.012, 0.012, 0.08), metal, x, 0.072 + y, -0.12);
+  gravPiece(new THREE.BoxGeometry(0.01, 0.01, 0.02), orange, x * 0.8, 0.072 + y * 0.8, -0.165);
+}
+gravPiece(new THREE.BoxGeometry(0.008, 0.026, 0.009), orange, 0, 0.03, -0.025);           // trigger
+const gravMuzzle = new THREE.Object3D();
+gravMuzzle.position.set(0, 0.072, -0.17);
+gravGun.add(gravMuzzle);
+const tether = new THREE.Line(new THREE.BufferGeometry().setFromPoints([V(), V(0, 0, -1)]),
+  new THREE.LineBasicMaterial({ color: 0xff9a2e }));
+tether.visible = false;
+tether.frustumCulled = false;
+scene.add(tether);
+
+const gravHolster = new THREE.Group();
+rig.add(gravHolster);
+const gravLeather = leather.clone();
+const gravPouch = new THREE.Mesh(pouch.geometry, gravLeather);
+gravPouch.position.copy(pouch.position);
+gravHolster.add(gravPouch);
+const gravStrap = new THREE.Mesh(strap.geometry, gravLeather);
+gravStrap.position.set(0.035, -0.04, -0.066);
+gravHolster.add(gravStrap);
+
+let gravHand = null, carried = null;
+const RANGE = 12;
+
+function holsterGrav() {
+  dropCarried();
+  if (gravHand) gravHand.gun = false;
+  gravHand = null;
+  gravHolster.add(gravGun);
+  gravGun.position.set(0, 0, 0);
+  gravGun.rotation.set(-Math.PI / 2, 0, 0);
+}
+
+function drawGrav(hand) {
+  gravHand = hand;
+  hand.gun = 'grav';
+  hand.model.root.add(gravGun);
+  gravGun.position.set(hand.model.side * 0.027, 0, -0.03);
+  gravGun.rotation.set(0, 0, 0);
+  buzz(hand, 0.7, 50);
+  play('draw');
+}
+
+function gravAim() {
+  gravGun.updateWorldMatrix(true, true);
+  const from = gravMuzzle.getWorldPosition(V());
+  const aim = V(0, 0, -1).applyQuaternion(gravMuzzle.getWorldQuaternion(new THREE.Quaternion()));
+  return { from, aim };
+}
+
+function dropCarried() {
+  if (!carried) return;
+  const { prop, part } = carried;
+  carried = null;
+  if (part && gravHand) release(gravHand);
+  if (prop) setTimeout(() => { if (!prop.holder && carried?.prop !== prop) prop.body.collisionFilterMask = -1; }, 400);
+}
+
+function pickUp(hand) {
+  const { from, aim } = gravAim();
+  const hit = raycast(from, aim, RANGE);
+  if (!hit || !(hit.prop || hit.part)) return buzz(hand, 0.2, 30);
+  if (hit.prop) {
+    if (hit.prop.frozen) setFrozen(hit.prop, false);
+    hit.prop.body.collisionFilterMask = 1; // cannot hit you while you carry it
+    carried = { prop: hit.prop };
+  } else {
+    const from = hit.local.clone().applyQuaternion(toQ(hit.part.body.quaternion)).add(toV(hit.part.body.position));
+    holdPart(hand, { part: hit.part, point: hit.local }, from);
+    hand.pull = 1;
+    carried = { part: hit.part, at: from.clone() };
+  }
+  buzz(hand, 0.8, 80);
+  play('gravity', from);
+}
+
+function launch(hand) {
+  const { from, aim } = gravAim();
+  const { prop, part } = carried;
+  dropCarried();
+  if (prop) prop.body.velocity.set(aim.x * 16, aim.y * 16, aim.z * 16);
+  else {
+    for (const p of part.ragdoll.parts) {
+      const k = p === part ? 13 : 9;
+      p.body.velocity.set(aim.x * k, aim.y * k + 1, aim.z * k);
+    }
+    part.ragdoll.brain.muscle = 0.25;
+  }
+  buzz(hand, 1, 100);
+  play('launch', from);
+}
+
+const gravTrigger = hand => carried ? launch(hand) : pickUp(hand);
+
+function updateGravity(dt) {
+  gravMark.visible = tether.visible = false;
+  core.scale.setScalar(carried ? 1.3 + Math.sin(performance.now() / 60) * 0.15 : 1);
+  if (!gravHand) return;
+  const { from, aim } = gravAim();
+  if (!carried) {
+    const hit = raycast(from, aim, RANGE);
+    if (hit && (hit.prop || hit.part)) frameTarget(gravMark, hit);
+    return;
+  }
+  const body = (carried.prop || carried.part).body;
+  const half = carried.prop?.half || V(0.15, 0.15, 0.15);
+  const goal = from.clone().addScaledVector(aim, 0.3 + Math.max(half.x, half.y, half.z));
+  goal.y = Math.max(goal.y, 0.1);
+  if (carried.prop) {
+    const v = goal.sub(toV(body.position)).multiplyScalar(12).clampLength(0, 18);
+    body.velocity.set(v.x, v.y + 9.82 * dt, v.z);
+    body.angularVelocity.scale(0.85, body.angularVelocity);
+  } else {
+    // Drag the ragdoll in at a limited speed so it does not tear apart
+    const move = goal.sub(carried.at).clampLength(0, 9 * dt);
+    carried.at.add(move);
+    const a = gravHand.anchor;
+    if (dt > 0) a.velocity.set(move.x / dt, move.y / dt, move.z / dt);
+    a.position.set(carried.at.x, carried.at.y, carried.at.z);
+    buzz(gravHand, 0.08, 20);
+  }
+  tether.geometry.setFromPoints([from, toV(body.position)]);
+  tether.visible = true;
 }
 
 // ---------- Options panel ----------
@@ -1639,31 +1950,89 @@ function raycast(from, aim, range) {
   return best;
 }
 
-function spawn(kind, hit, point) {
-  const player = camera.getWorldPosition(V());
-  const yaw = Math.atan2(player.x - point.x, player.z - point.z); // face you
-  const normal = hit ? hit.normal : V(0, 1, 0);
+let spawnTurn = 0; // extra rotation chosen with the right stick
+const sizes = {};
+function halfOf(kind) {
+  if (kind === 'ragdoll') return V(0.45, 1.1, 0.25);
+  if (kind === 'pyramid') return V(0.16, 0.15, 0.05);
+  if (!sizes[kind]) {
+    const def = PROPS[kind]();
+    sizes[kind] = def.half;
+    def.mesh.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); });
+  }
+  return sizes[kind];
+}
 
+// Where a new thing would go. The preview and the real spawn both use this.
+function placement(kind, hit, point) {
+  const player = camera.getWorldPosition(V());
+  const yaw = Math.atan2(player.x - point.x, player.z - point.z) + spawnTurn;
+  const normal = hit ? hit.normal : V(0, 1, 0);
   if (kind === 'ragdoll') {
     const at = point.clone().addScaledVector(flat(normal), 0.5);
-    if (flat(at.clone().sub(player)).length() < 0.8) return; // not on top of yourself
-    ragdolls.push(createRagdoll(at.x, at.z, yaw));
-    if (ragdolls.length > MAX_RAGDOLLS) removeRagdoll(ragdolls[0]);
-    return;
+    at.y = 0;
+    const clear = flat(at.clone().sub(player)).length() >= 0.8; // not on top of yourself
+    return { yaw, at, clear, center: at.clone().setY(1.1) };
   }
-  // Push the new prop out of the surface so it does not start inside it
-  const place = (name, spot) => {
-    const half = PROPS[name]().half; // size only
-    const n = normal.clone().applyQuaternion(yawQ(-yaw));
-    const out = Math.abs(n.x) * half.x + Math.abs(n.y) * half.y + Math.abs(n.z) * half.z;
-    addProp(name, spot.clone().addScaledVector(normal, out + 0.01), yaw);
-  };
-  if (kind !== 'pyramid') return place(kind, point);
-  const across = V(1, 0, 0).applyQuaternion(yawQ(yaw));
-  [3, 2, 1].forEach((count, row) => {
-    for (let i = 0; i < count; i++)
-      place('block', point.clone().addScaledVector(across, (i - (count - 1) / 2) * 0.105).add(V(0, row * 0.101, 0)));
+  // Push it out of the surface so it does not start inside it
+  const half = halfOf(kind);
+  const n = normal.clone().applyQuaternion(yawQ(-yaw));
+  const out = Math.abs(n.x) * half.x + Math.abs(n.y) * half.y + Math.abs(n.z) * half.z;
+  const center = point.clone().addScaledVector(normal, out + 0.01);
+  return { yaw, center, clear: true };
+}
+
+function spawn(kind, hit, point) {
+  const spot = placement(kind, hit, point);
+  if (!spot.clear) return false;
+  if (kind === 'ragdoll') {
+    const r = createRagdoll(spot.at.x, spot.at.z, spot.yaw);
+    ragdolls.push(r);
+    if (ragdolls.length > MAX_RAGDOLLS) removeRagdoll(ragdolls[0]);
+    remember(() => ragdolls.includes(r) && (removeRagdoll(r), true));
+    return true;
+  }
+  const made = [];
+  const add = (name, position) => { addProp(name, position, spot.yaw); made.push(props[props.length - 1]); };
+  if (kind === 'pyramid') {
+    const across = V(1, 0, 0).applyQuaternion(yawQ(spot.yaw));
+    const base = spot.center.clone().add(V(0, -0.1, 0));
+    [3, 2, 1].forEach((count, row) => {
+      for (let i = 0; i < count; i++)
+        add('block', base.clone().addScaledVector(across, (i - (count - 1) / 2) * 0.105).add(V(0, row * 0.101, 0)));
+    });
+  } else add(kind, spot.center);
+  remember(() => {
+    const left = made.filter(m => props.includes(m));
+    left.forEach(removeProp);
+    return left.length > 0;
   });
+  return true;
+}
+
+// Returns true if the shot did something
+function useTool(hit, point) {
+  const target = hit && (hit.prop || hit.part) ? hit : null;
+  if (!['remove', 'freeze', 'weld', 'unweld'].includes(selected)) return spawn(selected, hit, point);
+  if (!target) { weldFirst = null; return false; }
+  const body = (target.prop || target.part).body;
+  if (selected === 'remove') {
+    if (target.prop) removeProp(target.prop); else removeRagdoll(target.part.ragdoll);
+  } else if (selected === 'freeze') toggleFreeze(target);
+  else if (selected === 'unweld') {
+    const found = welds.filter(w => w.a === body || w.b === body);
+    found.forEach(unweld);
+    return found.length > 0;
+  } else if (!weldFirst) weldFirst = { body, half: target.prop?.half || target.part.body.shapes[0].halfExtents || V(.15, .15, .15) };
+  else {
+    if (weldFirst.body !== body && exists(weldFirst.body)) {
+      const w = weld(weldFirst.body, body);
+      remember(() => unweld(w));
+      play('weld', point);
+    }
+    weldFirst = null;
+  }
+  return true;
 }
 
 function shoot(hand) {
@@ -1672,19 +2041,15 @@ function shoot(hand) {
   const aim = V(0, 0, -1).applyQuaternion(muzzle.getWorldQuaternion(new THREE.Quaternion()));
   const hit = raycast(from, aim, 30);
   const point = hit ? hit.world : from.clone().addScaledVector(aim, 5);
-
-  if (selected === 'remove') {
-    if (hit?.prop) removeProp(hit.prop);
-    else if (hit?.part) removeRagdoll(hit.part.ragdoll);
-  } else spawn(selected, hit, point);
+  const worked = useTool(hit, point);
 
   beam.geometry.setFromPoints([from, point]);
   beam.geometry.computeBoundingSphere();
   beam.visible = true;
   beamTime = 0.08;
-  buzz(hand, 1, 40);
-  play(selected === 'remove' ? 'remove' : 'shoot', from);
-  if (selected !== 'remove') play('spawn', point);
+  buzz(hand, worked ? 1 : 0.3, 40);
+  play(selected === 'remove' ? 'remove' : selected === 'freeze' ? 'freeze' : 'shoot', from);
+  if (worked && PROPS[selected]) play('spawn', point);
 }
 
 
@@ -1701,10 +2066,11 @@ function updateHands(time, dt) {
     const onOptions = optionsHit(hand);
     if (hand.gun) {
       hand.last = null;
-      if (onOptions) {
+      const panel = onOptions || menuHit(hand);
+      if (panel) {
         hand.laser.visible = true;
         hand.laser.material.color.set(0xffffff);
-        hand.laser.scale.z = onOptions.distance;
+        hand.laser.scale.z = panel.distance;
       }
       continue;
     }
@@ -1756,6 +2122,7 @@ renderer.xr.addEventListener('sessionstart', () => { startAudio(); say('In VR: p
 renderer.xr.addEventListener('sessionend', () => say('Ready'));
 
 holsterGun();
+holsterGrav();
 
 // ---------- Main loop ----------
 let lastTime = 0;
@@ -1768,13 +2135,15 @@ function tick(time) {
   updateMenu(dt);
   updateOptions();
   updateHands(time, dt);
+  updateGravity(dt);
+  updatePreview();
   updateVignette(dt);
   moveEars();
   if (beam.visible && (beamTime -= dt) <= 0) beam.visible = false;
   if (dt > 0) {
-    for (const r of ragdolls) r.think(dt);
+    for (const r of ragdolls) if (!r.frozen) r.think(dt);
     for (let i = 0; i < 3; i++) {
-      for (const r of ragdolls) {
+      for (const r of ragdolls) if (!r.frozen) {
         r.applyMuscles(dt / 3);
         r.applyJointLimits(dt / 3);
       }
