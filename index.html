@@ -17,7 +17,7 @@
 </script>
 </head>
 <body>
-<div id="info">Left stick: walk &nbsp; Right stick: snap turn &nbsp; A: jump<br>Tool gun: hold Grip at your right hip, Trigger to shoot, right stick up/down rotates<br>Gravity gun: hold Grip at your left hip, Trigger to grab, Trigger again to launch<br>Physics gun: hold Grip behind your back at belt height, hold Trigger to carry, stick up/down reels, Y/B freezes<br>Hammer: hold Grip at the front of your belt and swing (face drives nails in, back pulls them out) &nbsp; Guns: hold Grip, Trigger fires<br>Grenade: grab its ring with your other hand and pull &nbsp; C4: throw it, then use the Detonator<br>Other hand: point at the menu and pull Trigger to choose<br>Grip or Trigger: grab what you touch &nbsp; Hold Y/B: pull in what you point at<br>X: clear everything &nbsp; Y (nothing in range): stand ragdolls up<br>Click left stick: options<br><b id="status">Loading...</b></div>
+<div id="info">Left stick: walk &nbsp; Right stick: snap turn &nbsp; A: jump<br>Tool gun: hold Grip at your right hip, Trigger to shoot, right stick up/down rotates<br>Gravity gun: hold Grip at your left hip, Trigger to grab, Trigger again to launch<br>Physics gun: hold Grip behind your back at belt height, hold Trigger to carry, stick up/down reels, Y/B freezes<br>Hammer: hold Grip at the front of your belt and swing (face places and drives nails, hook the back on a nail head and drag to pull it out) &nbsp; Guns: hold Grip, Trigger fires<br>Grenade: grab its ring with your other hand and pull &nbsp; C4: throw it, then use the Detonator<br>Other hand: point at the menu and pull Trigger to choose<br>Grip or Trigger: grab what you touch &nbsp; Hold Y/B: pull in what you point at<br>X: clear everything &nbsp; Y (nothing in range): stand ragdolls up<br>Click left stick: options<br><b id="status">Loading...</b></div>
 <script>
   // Shows problems on screen instead of leaving it black
   const say = t => { document.getElementById('status').textContent = t; };
@@ -65,7 +65,7 @@ const SANDBOX = [
     ['ragWeight', 'Ragdoll fall', ['floaty', 'normal', 'heavy'], 'normal'],
     ['ragStrength', 'Ragdoll muscles', ['limp', 'normal', 'strong'], 'normal'],
     ['nails', 'Nail welds', ['weak', 'normal', 'strong', 'unbreakable'], 'normal'],
-    ['nailLength', 'Nail length past target', ['15cm', '30cm', '50cm'], '30cm'],
+    ['nailLength', 'Nail max length', ['5cm', '10cm', '15cm'], '15cm'],
     ['fuse', 'Grenade fuse', ['2s', '4s', '6s'], '4s'],
     ['maxProps', 'Prop limit', ['30', '50', '80'], '50'],
     ['maxRagdolls', 'Ragdoll limit', ['1', '3', '5'], '3']
@@ -79,6 +79,8 @@ const sandboxRows = SANDBOX.flatMap(page => page[1]);
 for (const [key, , , start] of sandboxRows) settings[key] = start;
 const force = key => parseFloat(settings[key].slice(1));
 try { Object.assign(settings, JSON.parse(localStorage.getItem('sandbox-settings') || '{}')); } catch {}
+// A choice saved by an older version may no longer exist
+for (const [key, , values, start] of sandboxRows) if (!values.includes(settings[key])) settings[key] = start;
 const saveSettings = () => { try { localStorage.setItem('sandbox-settings', JSON.stringify(settings)); } catch {} };
 
 // ---------- Audio ----------
@@ -380,26 +382,53 @@ floor.receiveShadow = true;
 // How high the solid ground is under a point
 function groundHeight(x, z, from) {
   let best = 0;
-  // The map, and props you can stand on (one being carried does not count)
-  const solids = [
-    ...statics.map(s => ({ body: s.body, half: s.half })),
-    ...props.filter(p => !p.holder).map(p => ({ body: p.body, half: p.half }))
-  ];
-  for (const s of solids) {
-    const b = s.body, p = b.position;
-    if (Math.hypot(x - p.x, z - p.z) > s.half.length()) continue;
-    const inv = toQ(b.quaternion).invert();
-    const o = V(x - p.x, from - p.y, z - p.z).applyQuaternion(inv);
-    const d = V(0, -1, 0).applyQuaternion(inv);
-    let near = 0, far = from;
-    for (const k of ['x', 'y', 'z']) {
-      const t1 = (-s.half[k] - o[k]) / d[k], t2 = (s.half[k] - o[k]) / d[k];
-      near = Math.max(near, Math.min(t1, t2));
-      far = Math.min(far, Math.max(t1, t2));
-    }
-    if (near <= far && from - near > best) best = from - near;
+  // The map, and props solid enough to stand on (one being carried does not count)
+  const boxes = statics.map(s => ({ c: toV(s.body.position), q: toQ(s.body.quaternion), h: s.half }));
+  for (const p of props) if (!p.holder && (p.frozen || p.mass >= 1)) boxes.push(...boxesOf(p.body));
+  for (const b of boxes) {
+    if (Math.hypot(x - b.c.x, z - b.c.z) > b.h.length()) continue;
+    const t = slab(V(x, from, z), V(0, -1, 0), b);
+    // t.near is 0 when the start is inside the box, which is not ground
+    if (t && t.near > 1e-6 && from - t.near > best) best = from - t.near;
   }
   return best;
+}
+
+// The solid shapes of a body as boxes in the world
+function boxesOf(body, position = toV(body.position), quaternion = toQ(body.quaternion)) {
+  const list = [];
+  body.shapes.forEach((shape, i) => {
+    let h = shape.halfExtents;
+    if (!h && shape.type === CANNON.Shape.types.SPHERE) h = V(shape.radius, shape.radius, shape.radius);
+    else if (!h && shape.radiusTop !== undefined) {
+      const r = Math.max(shape.radiusTop, shape.radiusBottom);
+      h = V(r, shape.height / 2, r);
+    }
+    if (!h) return; // the floor plane
+    list.push({
+      c: toV(body.shapeOffsets[i]).applyQuaternion(quaternion).add(position),
+      q: quaternion.clone().multiply(toQ(body.shapeOrientations[i])),
+      h: V(h.x, h.y, h.z), nail: !!shape.isNail
+    });
+  });
+  return list;
+}
+
+// Where a ray enters and leaves a box, or null if it misses
+function slab(from, dir, box) {
+  const inv = box.q.clone().invert();
+  const o = from.clone().sub(box.c).applyQuaternion(inv), d = dir.clone().applyQuaternion(inv);
+  let near = 0, far = Infinity, side = null;
+  for (const k of ['x', 'y', 'z']) {
+    if (Math.abs(d[k]) < 1e-9) { if (Math.abs(o[k]) > box.h[k]) return null; continue; }
+    const a = (-box.h[k] - o[k]) / d[k], b = (box.h[k] - o[k]) / d[k];
+    if (Math.min(a, b) > near) { near = Math.min(a, b); side = k; }
+    far = Math.min(far, Math.max(a, b));
+  }
+  if (near > far) return null;
+  const normal = V();
+  if (side) normal[side] = -Math.sign(d[side]);
+  return { near, far, normal: normal.applyQuaternion(box.q) };
 }
 
 // Move a small sphere out of the map. Returns the corrected point.
@@ -1230,7 +1259,7 @@ function weld(a, b) {
   const c = new CANNON.LockConstraint(a, b);
   c.collideConnected = false;
   // Stiff, so a weld does not flex under load or along a long chain
-  for (const eq of c.equations) { eq.stiffness = 1e9; eq.relaxation = 2; }
+  for (const eq of c.equations) eq.setSpookParams(1e9, 3, 1 / 216);
   world.addConstraint(c);
   const w = { a, b, c };
   welds.push(w);
@@ -1296,6 +1325,7 @@ function removeRagdoll(r) {
 
 function clearAll() {
   while (nails.length) removeNail(nails[0]);
+  while (looseNails.length) removeLooseNail(looseNails[0]);
   while (props.length) removeProp(props[0]);
   while (ragdolls.length) removeRagdoll(ragdolls[0]);
   undoStack.length = 0;
@@ -1305,13 +1335,15 @@ function clearAll() {
 const nails = [];
 const NAIL_LIMIT = { weak: 250, normal: 800, strong: 2500, unbreakable: Infinity };
 const ARM_FORCE = 1400; // how hard you can pull on something that is joined to something else
-const NAIL_LENGTH = { '15cm': 0.15, '30cm': 0.3, '50cm': 0.5 };
+const NAIL_LENGTH = { '5cm': 0.05, '10cm': 0.1, '15cm': 0.15 };
 
 function removeNail(n) {
   const i = nails.indexOf(n);
   if (i < 0) return false;
   nails.splice(i, 1);
   if (n.weld) unweld(n.weld);
+  if (n.shape) n.body.removeShape(n.shape);
+  n.shape = null;
   scene.remove(n.mesh);
   n.mesh.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); });
   return true;
@@ -1335,94 +1367,173 @@ function breakWelds() {
   }
 }
 
-// How close a hammer must come to a nail head to strike it, and how close a new nail may start to another
-const NAIL_HIT = 0.03, NAIL_SPACING = 0.05, NAIL_HEAD_OFFSET = 0.012;
-
-// The head sits just above the surface and the shaft runs into the object; the head rises as a nail is pulled out
-function placeNail(n) {
-  const q = toQ(n.body.quaternion);
-  const d = n.dir.clone().applyQuaternion(q);
-  const surface = n.local.clone().applyQuaternion(q).add(toV(n.body.position));
-  const out = NAIL_HEAD_OFFSET + Math.max(n.start - n.depth, 0);
-  n.mesh.position.copy(surface).addScaledVector(d, -out);
-  n.mesh.quaternion.setFromUnitVectors(Y, d);
-  const len = out + n.depth; // from the head to the tip
-  n.shaft.scale.y = len;
-  n.shaft.position.y = len / 2;
-}
+// How close a hammer must come to a nail head, and how close two nails may start
+const NAIL_HIT = 0.035, NAIL_SPACING = 0.035, NAIL_HEAD = 0.006;
+const looseNails = [];
 
 // The body a hit landed on: a prop, a ragdoll part, the map or the floor
 const hitBody = hit => hit.body || (hit.prop || hit.part).body;
 
-// How far a nail would travel into the struck object, from the hit point to its far side
-function thicknessAt(hit, body, dir) {
-  const s = body.shapes[0];
-  const half = hit.prop?.half || s?.halfExtents || (s?.radius ? V(s.radius, s.radius, s.radius) : null);
-  if (!half) return 0.3; // the ground has no far side, so it gets a fixed depth
-  const inv = toQ(body.quaternion).invert();
-  const o = hit.world.clone().sub(toV(body.position)).applyQuaternion(inv);
-  const d = dir.clone().applyQuaternion(inv);
-  let far = Infinity;
-  for (const k of ['x', 'y', 'z']) {
-    if (Math.abs(d[k]) < 1e-9) continue;
-    far = Math.min(far, (d[k] > 0 ? half[k] - o[k] : -half[k] - o[k]) / d[k]);
-  }
-  return Number.isFinite(far) ? Math.max(far, 0) : 0.3;
+// The first real surface along a short line, tested against each shape rather than a prop's outline
+function nailRay(from, dir, reach, skip = () => false) {
+  let best = null;
+  const test = (box, found) => {
+    const t = slab(from, dir, box);
+    if (!t || t.near <= 1e-5 || t.near > reach || (best && t.near >= best.distance)) return;
+    best = { ...found, distance: t.near, normal: t.normal, thickness: t.far - t.near };
+  };
+  for (const s of statics) if (!skip(s.body)) test({ c: s.pos, q: s.q, h: s.half }, { body: s.body });
+  for (const p of props) if (!skip(p.body)) for (const b of boxesOf(p.body)) if (!b.nail) test(b, { prop: p });
+  for (const p of allParts()) if (!skip(p.body)) for (const b of boxesOf(p.body)) if (!b.nail) test(b, { part: p });
+  const down = dir.y < 0 ? -from.y / dir.y : -1;
+  if (!skip(floorBody) && down > 0 && down <= reach && (!best || down < best.distance))
+    best = { body: floorBody, distance: down, normal: V(0, 1, 0), thickness: Infinity };
+  if (best) best.world = from.clone().addScaledVector(dir, best.distance);
+  return best;
 }
 
-// A new nail: as long as the object it goes into, plus the setting's extra length, pointing into the face that was struck
+// Where the nail meets the surface, which way it points, and where its head is
+function nailFrame(n) {
+  const q = toQ(n.body.quaternion);
+  const d = n.dir.clone().applyQuaternion(q);
+  const surface = n.local.clone().applyQuaternion(q).add(toV(n.body.position));
+  const out = Math.max(n.length - n.depth, 0) + NAIL_HEAD;
+  return { d, surface, out, head: surface.clone().addScaledVector(d, -out) };
+}
+
+// Only the part inside the object is hidden; the mesh is always the whole nail
+function placeNail(n) {
+  const f = nailFrame(n);
+  n.mesh.position.copy(f.head);
+  n.mesh.quaternion.setFromUnitVectors(Y, f.d);
+}
+
+// The part sticking out is solid, and is part of whatever it is in
+function shapeNail(n) {
+  if (n.shape) n.body.removeShape(n.shape);
+  n.shape = null;
+  const out = n.length - n.depth + NAIL_HEAD;
+  if (out < 0.015) return; // a flush head does not stop things lying flat on it
+  n.shape = new CANNON.Box(new CANNON.Vec3(0.007, out / 2, 0.007));
+  n.shape.isNail = true;
+  const middle = n.local.clone().addScaledVector(n.dir, -out / 2);
+  const q = new THREE.Quaternion().setFromUnitVectors(Y, n.dir);
+  n.body.addShape(n.shape, new CANNON.Vec3(middle.x, middle.y, middle.z), new CANNON.Quaternion(q.x, q.y, q.z, q.w));
+  n.body.aabbNeedsUpdate = true;
+  n.body.wakeUp();
+}
+
+function nailMesh(length) {
+  const mesh = new THREE.Group(), iron = new THREE.MeshLambertMaterial({ color: 0xd5dbe2, emissive: 0x222222 });
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.003, length, 8), iron);
+  shaft.position.y = length / 2; // the mesh starts at the head
+  mesh.add(shaft, new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.007, 12), iron));
+  scene.add(mesh);
+  return mesh;
+}
+
+// A new nail stands fully out. Its length is chosen now: enough to reach what is behind,
+// otherwise short enough to stay inside what it goes into, and never over the maximum.
 function newNail(hit) {
   const body = hitBody(hit);
   const inverse = toQ(body.quaternion).invert();
   const inward = hit.normal.clone().negate();
-  const thickness = thicknessAt(hit, body, inward);
-  const length = thickness + NAIL_LENGTH[settings.nailLength];
-  const mesh = new THREE.Group(), iron = new THREE.MeshLambertMaterial({ color: 0xd5dbe2, emissive: 0x222222 });
-  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.003, 1, 8), iron); // scaled to the nail in placeNail
-  mesh.add(shaft, new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.007, 12), iron));
-  scene.add(mesh);
-  const start = Math.min(0.03, length);
+  const max = NAIL_LENGTH[settings.nailLength];
+  const own = hit.part?.ragdoll;
+  const skip = b => b === body || (own && own.parts.some(p => p.body === b));
+  const thick = Math.min(hit.thickness, 1);
+  // Start the search just inside the far face, so something touching it is found
+  const start = hit.world.clone().addScaledVector(inward, Math.max(thick - 0.004, 0.001));
+  const behind = hit.thickness < max ? nailRay(start, inward, 0.08, skip) : null;
+  const reachAt = behind ? behind.distance + hit.world.distanceTo(start) : null;
+  const length = clamp(behind ? reachAt + 0.05 : thick * 0.9, 0.02, max);
   const nail = {
-    body, shaft, mesh, thickness, length, start, depth: start, weld: null,
+    body, shape: null, mesh: nailMesh(length), length, depth: 0.008, weld: null,
     local: hit.world.clone().sub(toV(body.position)).applyQuaternion(inverse),
     dir: inward.applyQuaternion(inverse),
     owner: hit.part?.ragdoll || hit.prop || null
   };
   nails.push(nail);
   if (nails.length > 60) removeNail(nails[0]);
+  shapeNail(nail);
   placeNail(nail);
   remember(() => removeNail(nail));
   return nail;
 }
 
-// The back of the hammer draws a nail out; once it is clear of the object, the nail is gone
-function pullNail(n) {
-  n.depth -= 0.045;
-  n.body.wakeUp();
-  if (n.depth <= 0.005) { removeNail(n); return; }
-  if (n.weld && n.depth < n.thickness) { unweld(n.weld); n.weld = null; }
+// Drawn out by "amount". Once it is all the way out, it drops.
+function pullNail(n, amount) {
+  if (amount <= 0) return;
+  n.depth -= amount;
+  if (n.weld && n.depth < n.joinDepth) { unweld(n.weld); n.weld = null; }
+  if (n.depth <= 0) return dropNail(n);
+  shapeNail(n);
   placeNail(n);
+}
+
+function dropNail(n) {
+  const f = nailFrame(n);
+  removeNail(n);
+  const mesh = nailMesh(n.length);
+  // The body's middle is the middle of the nail
+  const inner = new THREE.Group();
+  inner.add(...mesh.children);
+  inner.position.y = -n.length / 2;
+  mesh.add(inner);
+  const body = new CANNON.Body({ mass: 0.05, material: solidMaterial, angularDamping: 0.2,
+    shape: new CANNON.Box(new CANNON.Vec3(0.008, n.length / 2 + 0.004, 0.008)),
+    collisionFilterGroup: 8, collisionFilterMask: 1 });
+  const middle = f.surface.clone().addScaledVector(f.d, -(n.length / 2 + 0.01));
+  body.position.set(middle.x, middle.y, middle.z);
+  const q = new THREE.Quaternion().setFromUnitVectors(Y, f.d);
+  body.quaternion.set(q.x, q.y, q.z, q.w);
+  body.velocity.set(-f.d.x * 0.6, -f.d.y * 0.6 + 0.5, -f.d.z * 0.6);
+  body.angularVelocity.set((Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8, (Math.random() - 0.5) * 8);
+  world.addBody(body);
+  looseNails.push({ body, mesh, age: 0 });
+  if (looseNails.length > 30) removeLooseNail(looseNails[0]);
+  play('pin', f.surface);
+}
+
+function removeLooseNail(n) {
+  looseNails.splice(looseNails.indexOf(n), 1);
+  world.removeBody(n.body);
+  scene.remove(n.mesh);
+  n.mesh.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); });
+}
+
+// Loose nails lie where they fall for a few seconds, shrink and vanish
+function updateLooseNails(dt) {
+  for (const n of [...looseNails]) {
+    n.age += dt;
+    n.mesh.position.copy(n.body.position);
+    n.mesh.quaternion.copy(n.body.quaternion);
+    n.mesh.scale.setScalar(clamp((8 - n.age) / 1.5, 0.01, 1));
+    if (n.age > 8 || n.body.position.y < -2) removeLooseNail(n);
+  }
 }
 
 // Has the tip gone right through into something else? Then join the two.
 function nailReach(n) {
   if (n.weld && welds.includes(n.weld)) return;
-  const q = toQ(n.body.quaternion);
-  const d = n.dir.clone().applyQuaternion(q);
-  const from = n.local.clone().applyQuaternion(q).add(toV(n.body.position));
-  const behind = raycast(from, d, n.depth, { margin: 0,
-    skip: body => body === n.body || (n.owner?.parts && n.owner.parts.some(p => p.body === body)) });
+  const f = nailFrame(n);
+  // Search from just above the surface so something touching the far face is not missed
+  const behind = nailRay(f.surface.clone().addScaledVector(f.d, -0.002), f.d, n.depth + 0.002,
+    body => body === n.body || (n.owner?.parts && n.owner.parts.some(p => p.body === body)));
   if (!behind) return;
   const other = hitBody(behind);
   if (other.mass === 0 && n.body.mass === 0) return; // two fixed things: nothing to join
   n.weld = weld(n.body, other);
   n.weld.breakable = true;
-  play('weld', from);
+  n.joinDepth = behind.distance;
+  play('weld', f.surface);
 }
 
 function driveNail(n, hard) {
-  n.depth = Math.min(n.depth + (hard ? 0.07 : 0.045), n.length);
+  if (n.depth >= n.length) return nailReach(n);
+  n.depth = Math.min(n.depth + (hard ? 0.05 : 0.03), n.length);
   n.body.wakeUp();
+  shapeNail(n);
   placeNail(n);
   nailReach(n);
 }
@@ -1598,10 +1709,145 @@ function updateItems(dt) {
   for (const n of nails) placeNail(n);
 }
 
-// ---------- Keeping things from getting stuck ----------
+// ---------- Solid holding ----------
+// A carried thing is never aimed inside something else, so the physics has nothing to fight
+const SKIN = 0.001, FLAT_ANGLE = Math.cos(THREE.MathUtils.degToRad(35));
+
+const axesOf = q => [V(1, 0, 0).applyQuaternion(q), V(0, 1, 0).applyQuaternion(q), V(0, 0, 1).applyQuaternion(q)];
+const reachAlong = (axes, h, n) => Math.abs(n.dot(axes[0])) * h.x + Math.abs(n.dot(axes[1])) * h.y + Math.abs(n.dot(axes[2])) * h.z;
+
+// Do two boxes overlap? Returns the shortest way to move "a" out of "b"
+function overlap(a, b) {
+  const between = a.c.clone().sub(b.c);
+  if (between.length() > a.h.length() + b.h.length()) return null;
+  a.axes ||= axesOf(a.q);
+  b.axes ||= axesOf(b.q);
+  let depth = Infinity, normal = null, face = false;
+  const test = (axis, isFace) => {
+    const d = between.dot(axis);
+    const o = reachAlong(a.axes, a.h, axis) + reachAlong(b.axes, b.h, axis) - Math.abs(d);
+    if (o <= 0) return false;
+    if (isFace ? o < depth : o < depth * 0.95 - 0.001) { // flat faces are preferred to edges
+      depth = o; face = isFace;
+      normal = axis.clone().multiplyScalar(d < 0 ? -1 : 1);
+    }
+    return true;
+  };
+  for (const axis of [...b.axes, ...a.axes]) if (!test(axis, true)) return null;
+  for (const i of a.axes) for (const j of b.axes) {
+    const axis = i.clone().cross(j);
+    if (axis.lengthSq() > 1e-6 && !test(axis.normalize(), false)) return null;
+  }
+  return { normal, depth, face };
+}
+
+// Everything nailed or welded to a body moves with it, so is not an obstacle
+function joinedTo(body) {
+  const group = new Set([body]);
+  for (const b of group) for (const w of b.type === CANNON.Body.STATIC && b !== body ? [] : welds) {
+    if (w.a === b) group.add(w.b);
+    if (w.b === b) group.add(w.a);
+  }
+  return group;
+}
+
+// Can one point see another, with no part of the map between them?
+function clearLine(a, b) {
+  const d = b.clone().sub(a), length = d.length();
+  if (length < 1e-6) return true;
+  d.divideScalar(length);
+  return !statics.some(s => {
+    const t = slab(a, d, { c: s.pos, q: s.q, h: s.half });
+    return t && t.near < length;
+  });
+}
+
+// The closest pose to the wanted one that is not inside anything. It travels there
+// from "start" in small steps, so it cannot pass through a wall.
+// soft: also stop at loose props (not done for a fast swing, which should knock them away)
+function solidPose(body, start, wanted, turn, soft, settle) {
+  const group = joinedTo(body);
+  const radius = Math.max(...boxesOf(body, V(), new THREE.Quaternion()).map(b => b.c.length() + b.h.length()));
+  const eye = camera.getWorldPosition(V());
+  const from = start.distanceTo(wanted) > 0.5 && clearLine(eye, wanted) ? wanted : start;
+  const path = wanted.clone().sub(from), length = path.length();
+  const mid = from.clone().add(wanted).multiplyScalar(0.5), near = length / 2 + radius + 0.1;
+  const obstacles = statics.filter(s => !group.has(s.body) && mid.distanceTo(s.pos) < s.radius + near)
+    .map(s => ({ c: s.pos, q: s.q, h: s.half }));
+  for (const p of props) {
+    if (group.has(p.body) || p.holder || (!p.frozen && !soft) || mid.distanceTo(toV(p.body.position)) > near + p.half.length()) continue;
+    obstacles.push(...boxesOf(p.body));
+  }
+  const turned = turn.clone();
+  const shapes = () => boxesOf(body, V(), turned);
+  const at = (b, p) => ({ c: b.c.clone().add(p), q: b.q, h: b.h, axes: b.axes });
+
+  // Near a flat surface and nearly lined up with it? Then lie flat against it
+  if (settle) {
+    let best = null, normal = null;
+    for (const own of shapes()) {
+      if (own.nail) continue;
+      const wide = { c: own.c.clone().add(wanted), q: own.q, h: own.h.clone().addScalar(0.015) };
+      for (const o of obstacles) {
+        const hit = overlap(wide, o);
+        if (hit?.face && (!best || hit.depth > best)) { best = hit.depth; normal = hit.normal; }
+      }
+      const low = wanted.y + own.c.y - reachAlong(axesOf(own.q), own.h, Y);
+      if (low < 0.015 && (!best || 0.015 - low > best)) { best = 0.015 - low; normal = Y.clone(); }
+    }
+    if (normal) {
+      let face = null;
+      for (const axis of axesOf(turned)) if (!face || Math.abs(axis.dot(normal)) > Math.abs(face.dot(normal))) face = axis;
+      if (face.dot(normal) < 0) face.negate();
+      if (face.dot(normal) > FLAT_ANGLE) turned.premultiply(new THREE.Quaternion().setFromUnitVectors(face, normal));
+    }
+  }
+
+  const own = shapes();
+  for (const b of own) b.axes = axesOf(b.q);
+  const p = from.clone();
+  const steps = clamp(Math.ceil(length / 0.02), 1, 200);
+  const stride = path.divideScalar(steps);
+  for (let i = 0; i < steps; i++) {
+    p.add(stride);
+    for (let pass = 0; pass < 6; pass++) {
+      let moved = false;
+      for (const b of own) {
+        for (const o of obstacles) {
+          const hit = overlap(at(b, p), o);
+          if (!hit || hit.depth < 1e-5) continue;
+          p.addScaledVector(hit.normal, hit.depth + SKIN);
+          moved = true;
+        }
+        const low = p.y + b.c.y - reachAlong(b.axes, b.h, Y);
+        if (low < 0) { p.y += SKIN - low; moved = true; }
+      }
+      if (!moved) break;
+    }
+  }
+  return { pos: p, quat: turned };
+}
+
+// A dropped thing starts hitting you again only once it is clear of your body
+function restoreMask(body, carriedAgain) {
+  setTimeout(() => {
+    if (carriedAgain() || !world.bodies.includes(body)) return;
+    const boxes = boxesOf(body);
+    const inside = playerBody.shapeOffsets.some(o => {
+      const c = toV(playerBody.position).add(toV(o));
+      return boxes.some(b => {
+        const local = c.clone().sub(b.c).applyQuaternion(b.q.clone().invert());
+        return local.distanceTo(local.clone().clamp(b.h.clone().negate(), b.h)) < BODY_R + 0.02;
+      });
+    });
+    if (inside) restoreMask(body, carriedAgain);
+    else body.collisionFilterMask = -1;
+  }, 300);
+}
+
 // Steer a carried body towards a pose. Walls and other objects still push back.
 function drive(body, goalPos, goalQuat, h) {
-  const v = goalPos.clone().sub(toV(body.position)).multiplyScalar(0.5 / h).clampLength(0, 30);
+  const v = goalPos.clone().sub(toV(body.position)).multiplyScalar(0.5 / h).clampLength(0, 12);
   for (const c of world.contacts) {
     const side = c.bi === body ? 1 : c.bj === body ? -1 : 0;
     const other = side === 1 ? c.bj : c.bi;
@@ -1891,14 +2137,16 @@ const TOOL_SPOTS = {
   tool: [[0, 0.07, -0.19, 0.025], [0, 0.07, -0.06, 0.035]],
   grav: [[0, 0.072, -0.17, 0.045], [0, 0.072, -0.02, 0.04]],
   phys: [[0, 0.07, -0.17, 0.035], [0, 0.07, -0.02, 0.035]],
-  hammer: [[0, 0.17, -0.11, 0.025]]
+  hammer: [[0, 0.17, -0.1, 0.025], [0, 0.17, 0.02, 0.022], [0, 0.04, -0.01, 0.018]]
 };
 
 // The drawn hand slides towards your real hand, stopping at anything solid
 function blockHand(hand) {
   const m = hand.model;
   const goal = m.root.getWorldPosition(V());
-  if (!hand.proxy || hand.proxy.distanceTo(goal) > 20) hand.proxy = goal.clone(); // only a 20 m jump starts again
+  // If your real hand is in plain sight of your head, a drawn hand left far behind catches up
+  if (!hand.proxy || (hand.proxy.distanceTo(goal) > 0.35 && clearLine(camera.getWorldPosition(V()), goal)))
+    hand.proxy = goal.clone();
   const spots = m.touch.map(o => [o.getWorldPosition(V()).sub(goal), o.userData.radius]);
   if (hand.gun) {
     const q = m.root.getWorldQuaternion(new THREE.Quaternion());
@@ -1935,20 +2183,28 @@ function updateHandModel(hand, dt) {
 
   // Don't bump into what you are holding or have just let go of
   hand.noTouch = hand.held || hand.part ? 0.35 : Math.max(hand.noTouch - dt, 0);
+  // Soft while reaching for something, and stays soft until the hand is clear, so nothing gets flung
+  const wrist = hand.grip.position, moved = hand.was && dt > 0 ? wrist.distanceTo(hand.was) / dt : 0;
+  hand.was = wrist.clone();
+  const close = !!nearestProp(hand.grip.getWorldPosition(V()), 0.16);
+  if (hand.held || hand.part) hand.soft = true;
+  else if (!close) hand.soft = false;
+  else if (moved < 0.9) hand.soft = true;
+
   const at = new THREE.Vector3();
   m.touch.forEach((o, i) => {
     const body = hand.colliders[i];
     o.getWorldPosition(at);
     const goal = new CANNON.Vec3(at.x, at.y, at.z);
     const move = goal.vsub(body.position);
-    body.collisionFilterMask = hand.noTouch > 0 ? 0 : 1;
+    body.collisionFilterMask = hand.noTouch > 0 || hand.soft ? 0 : 1;
     if (move.length() > 0.4 || dt <= 0) {
       body.position.copy(goal);
       body.velocity.setZero();
     } else {
       move.scale(1 / dt, body.velocity);
       const speed = body.velocity.length();
-      if (speed > 5) body.velocity.scale(5 / speed, body.velocity);
+      if (speed > 2.5) body.velocity.scale(2.5 / speed, body.velocity);
     }
     body.aabbNeedsUpdate = true;
   });
@@ -2045,7 +2301,7 @@ const local = new THREE.Vector3();
 const inverse = new THREE.Matrix4();
 
 // Closest prop to a point, if one is within reach
-function nearestProp(point, reach = 0.07, taker = null) {
+function nearestProp(point, reach = 0.11, taker = null) {
   let best = null, bestDist = reach;
   for (const b of props) {
     if (b.holder && (!taker || b.holder === taker)) continue;
@@ -2158,7 +2414,7 @@ function pullFromRange(hand) {
   if (!hand.model || hand.gun || hand.held || hand.part || optionsHit(hand) || menuHit(hand)) return false;
   const aimed = aimAt(hand);
   if (!aimed) return false;
-  if (aimed.prop) holdProp(hand, aimed.prop, true);
+  if (aimed.prop) holdProp(hand, aimed.prop, true, aimed.local);
   else {
     const from = aimed.local.clone().applyQuaternion(toQ(aimed.part.body.quaternion)).add(toV(aimed.part.body.position));
     holdPart(hand, { part: aimed.part, point: aimed.local }, from);
@@ -2185,7 +2441,7 @@ function holdPart(hand, hit, from) {
   play('grab', hit.part.body.position);
 }
 
-function holdProp(hand, b, fromRange) {
+function holdProp(hand, b, fromRange, point) {
   if (b.holder && b.holder !== hand) release(b.holder); // taken out of your other hand
   if (b.stuck) { // peel C4 off
     for (const w of [...welds]) if (w.a === b.body || w.b === b.body) unweld(w);
@@ -2197,6 +2453,7 @@ function holdProp(hand, b, fromRange) {
   hand.held = b;
   b.holder = hand;
   hand.history.length = 0;
+  hand.asked = null;
   hand.grip.updateMatrixWorld();
   b.mesh.updateMatrixWorld();
   hand.offset.copy(hand.grip.matrixWorld).invert().multiply(b.mesh.matrixWorld);
@@ -2210,9 +2467,8 @@ function holdProp(hand, b, fromRange) {
   hand.pull = fromRange ? 0 : 1;
   hand.pullTo = null;
   if (fromRange) {
-    // Where it should end up: just in front of your hand
-    const rest = new THREE.Vector3(0, 0, -(0.04 + Math.max(b.half.x, b.half.y, b.half.z))).applyQuaternion(hand.controller.getWorldQuaternion(new THREE.Quaternion()))
-      .add(hand.grip.getWorldPosition(new THREE.Vector3()));
+    // The spot you pointed at ends up in your hand
+    const rest = hand.grip.getWorldPosition(V()).sub((point || V()).clone().applyQuaternion(toQ(b.body.quaternion)));
     hand.pullFrom = new THREE.Vector3().setFromMatrixPosition(hand.offset);
     hand.pullTo = hand.grip.worldToLocal(rest);
   }
@@ -2231,12 +2487,16 @@ function release(hand) {
     hand.drag = null;
     hand.part = null;
   }
+  hand.last = null;     // forget where the hand was before the grab,
+  hand.cooldown = 0.4;  // and do not punch what you have just let go of
   const b = hand.held;
   if (!b) return;
   hand.held = null;
   b.holder = null;
   buzz(hand, 0.2, 20);
-  setTimeout(() => { if (!b.holder) b.body.collisionFilterMask = -1; }, 400);
+  restoreMask(b.body, () => !!b.holder || carried?.prop === b || physCarry?.prop === b);
+  b.body.velocity.setZero(); // only a real throw gives it speed
+  b.body.angularVelocity.setZero();
   // Throw speed = how far the block moved over the last moments
   const h = hand.history;
   if (h.length > 1) {
@@ -2245,12 +2505,13 @@ function release(hand) {
     if (t > 0) {
       const v = last.pos.clone().sub(first.pos).divideScalar(t);
       v.clampLength(0, 14);
+      if (v.length() < 0.6) { b.body.wakeUp(); return; } // placed, not thrown
       b.body.velocity.set(v.x, v.y, v.z);
       const q = last.quat.clone().multiply(first.quat.clone().invert());
       if (q.w < 0) q.set(-q.x, -q.y, -q.z, -q.w);
       const s = Math.sqrt(1 - q.w * q.w);
       if (s > 0.001) {
-        const speed = 2 * Math.acos(Math.min(q.w, 1)) / t / s;
+        const speed = Math.min(2 * Math.acos(Math.min(q.w, 1)) / t, 15) / s;
         b.body.angularVelocity.set(q.x * speed, q.y * speed, q.z * speed);
       }
     }
@@ -2613,7 +2874,7 @@ function dropCarried() {
   const { prop, part } = carried;
   carried = null;
   if (part && gravHand) release(gravHand);
-  if (prop) setTimeout(() => { if (!prop.holder && carried?.prop !== prop) prop.body.collisionFilterMask = -1; }, 400);
+  if (prop) restoreMask(prop.body, () => !!prop.holder || carried?.prop === prop || physCarry?.prop === prop);
 }
 
 function pickUp(hand) {
@@ -2669,7 +2930,9 @@ function updateGravity(dt) {
   const goal = from.clone().addScaledVector(aim, 0.3 + Math.max(half.x, half.y, half.z));
   goal.y = Math.max(goal.y, 0.1); // never under the floor
   if (carried.prop) {
-    const v = goal.sub(toV(body.position)).multiplyScalar(12).clampLength(0, 10);
+    const stop = solidPose(body, toV(body.position), goal, toQ(body.quaternion), !carried.asked || goal.distanceTo(carried.asked) < dt * 1.5, false);
+    carried.asked = goal.clone();
+    const v = stop.pos.sub(toV(body.position)).multiplyScalar(12).clampLength(0, 10);
     body.velocity.set(v.x, v.y + G * dt, v.z);
     body.angularVelocity.scale(0.85, body.angularVelocity);
   } else {
@@ -2781,9 +3044,7 @@ function physDrop() {
   const { prop, part } = physCarry;
   physCarry = null;
   if (part && physHand) release(physHand); // keeps its speed, so you can fling it
-  if (prop) setTimeout(() => {
-    if (!prop.holder && carried?.prop !== prop && physCarry?.prop !== prop) prop.body.collisionFilterMask = -1;
-  }, 400);
+  if (prop) restoreMask(prop.body, () => !!prop.holder || carried?.prop === prop || physCarry?.prop === prop);
 }
 
 // B or Y while carrying: leave it frozen where it is
@@ -2816,8 +3077,13 @@ function updatePhys(dt) {
   const point = from.clone().addScaledVector(aim, physCarry.dist);
   point.y = Math.max(point.y, 0.05); // never under the floor
   if (physCarry.prop) {
-    physCarry.goalQuat.copy(q).multiply(physCarry.turn);
-    physCarry.goalPos.copy(point).sub(physCarry.local.clone().applyQuaternion(physCarry.goalQuat));
+    const turn = q.clone().multiply(physCarry.turn);
+    const wanted = point.clone().sub(physCarry.local.clone().applyQuaternion(turn));
+    const gentle = !physCarry.asked || wanted.distanceTo(physCarry.asked) < dt * 1.5;
+    physCarry.asked = wanted.clone();
+    const solid = solidPose(body, physCarry.goalPos, wanted, turn, gentle, true);
+    physCarry.goalQuat.copy(solid.quat);
+    physCarry.goalPos.copy(solid.pos);
   } else {
     const move = point.sub(physCarry.at).clampLength(0, 9 * dt);
     physCarry.at.add(move);
@@ -2868,51 +3134,76 @@ function drawHammer(hand) {
   hammer.position.set(hand.model.side * 0.027, 0, -0.03);
   hammer.rotation.set(-0.35, 0, 0);
   hand.strike = null;
+  hand.hooked = null;
   buzz(hand, 0.7, 50);
   play('draw');
 }
 
 function updateHammer(dt) {
   const hand = hammerHand;
-  if (!hand || dt <= 0) return;
+  if (!hand || dt <= 0 || !hand.proxy) return;
   hammer.updateWorldMatrix(true, true);
-  // Measured relative to you, so walking does not count as a swing
-  const now = {
-    face: rig.worldToLocal(hammerFace.getWorldPosition(V())),
-    back: rig.worldToLocal(hammerBack.getWorldPosition(V()))
-  };
+  // Follow your real hand, not the drawn one that stops at walls, so a strike on a wall keeps its speed.
+  // Measured relative to you, so walking does not count as a swing.
+  const held = hand.grip.getWorldPosition(V()).sub(hand.proxy);
+  const real = point => rig.worldToLocal(point.getWorldPosition(V()).add(held));
+  const now = { face: real(hammerFace), back: real(hammerBack) };
   const last = hand.strike;
   hand.strike = now;
   hand.strikeWait = Math.max((hand.strikeWait || 0) - dt, 0);
-  if (!last || hand.strikeWait > 0) return;
+  if (!last) return;
 
-  // Where one part of the head went during this moment
+  // Where one end of the head went during this moment
   const swing = part => {
     const from = rig.localToWorld(last[part].clone()), to = rig.localToWorld(now[part].clone());
     return { from, to, speed: from.distanceTo(to) / dt };
   };
   const face = swing('face'), back = swing('back');
-  const moving = s => s.speed >= 0.8 && s.speed <= 40;
-  const nailOn = s => nails.find(n => segmentPointDistance(s.from, s.to, n.mesh.position) < NAIL_HIT);
-  let struck = false;
 
-  // The back pulls a nail out; the face drives a nail in
-  const pulled = moving(back) ? nailOn(back) : null;
-  if (pulled) { pullNail(pulled); struck = true; }
-  const driven = moving(face) ? nailOn(face) : null;
-  if (driven) { driveNail(driven, face.speed > 2.5); struck = true; }
-
-  // Otherwise the face meets a surface and starts a new nail there, unless another nail is already touching that spot
-  if (!struck && moving(face)) {
-    const dir = face.to.clone().sub(face.from);
-    const hit = raycast(face.from, dir.clone().normalize(), dir.length() + 0.05, { margin: 0.01 });
-    if (hit && !nails.some(n => n.mesh.position.distanceTo(hit.world) < NAIL_SPACING)) {
-      nailReach(newNail(hit));
-      struck = true;
+  // Hooked on a nail: it comes out as far as you drag the back of the hammer away
+  const hooked = hand.hooked;
+  if (hooked) {
+    const f = nailFrame(hooked), out = f.d.clone().negate();
+    const offset = back.to.clone().sub(f.head);
+    const sideways = offset.clone().addScaledVector(out, -offset.dot(out)).length();
+    if (!nails.includes(hooked) || sideways > 0.07 || offset.length() > 0.09) hand.hooked = null;
+    else {
+      const drawn = Math.min(back.to.clone().sub(back.from).dot(out), 0.03);
+      if (drawn > 0.0005) { pullNail(hooked, drawn); buzz(hand, 0.3, 15); }
+      if (!nails.includes(hooked)) hand.hooked = null;
+      return;
     }
   }
-  if (!struck) return;
-  hand.strikeWait = 0.22;
+
+  const touching = (s, n) => segmentPointDistance(s.from, s.to, nailFrame(n).head) < NAIL_HIT;
+  // The back catches a nail head when it is the nearer end. A sharp knock with it also loosens the nail.
+  // The head must be beyond the back, not between it and the face, or a backswing would snag nails
+  const backward = back.to.clone().sub(face.to).normalize();
+  const caught = !hand.strikeWait && back.speed < 40 && nails.find(n => touching(back, n) &&
+    nailFrame(n).head.sub(back.to).dot(backward) > -0.025);
+  if (caught) {
+    hand.hooked = caught;
+    buzz(hand, 0.6, 30);
+    play('click', back.to);
+    if (back.speed > 1.2 && !hand.strikeWait) { hand.strikeWait = 0.22; pullNail(caught, 0.025); }
+    return;
+  }
+  if (hand.strikeWait > 0 || face.speed < 0.6 || face.speed > 40) return;
+  // Only a forward strike counts: the face leads, so a backswing does nothing
+  const travel = face.to.clone().sub(face.from);
+  if (travel.dot(face.to.clone().sub(back.to)) <= 0) return;
+
+  // A nail is only driven by a blow going the way it points
+  const driven = nails.find(n => touching(face, n) && travel.dot(nailFrame(n).d) > travel.length() * 0.4);
+  if (driven) driveNail(driven, face.speed > 2);
+  else {
+    // A new nail only when the face itself meets a surface with no nail already there
+    const move = face.to.clone().sub(face.from), length = move.length();
+    const hit = nailRay(face.from, move.normalize(), length + 0.015);
+    if (!hit || nails.some(n => nailFrame(n).surface.distanceTo(hit.world) < NAIL_SPACING)) return;
+    nailReach(newNail(hit));
+  }
+  hand.strikeWait = 0.3;
   play('hammer', face.to);
   buzz(hand, 1, 50);
 }
@@ -3295,11 +3586,13 @@ function updateHands(time, dt) {
     else if (hand.pullTo) { hand.offset.setPosition(hand.pullTo); hand.pullTo = null; }
     target.multiplyMatrices(hand.grip.matrixWorld, hand.offset).decompose(pos, quat, scale);
     }
-    // follow where the hand is allowed to be, so the prop does not reach through walls
-    if (hand.proxy) pos.add(hand.proxy.clone().sub(hand.grip.getWorldPosition(V())));
-    hand.goalPos.copy(pos);   // the physics loop steers the prop here
-    hand.goalQuat.copy(quat);
-    hand.history.push({ time, pos: pos.clone(), quat: quat.clone() });
+    // Stop at whatever is in the way; a loose prop only stops it when moving gently
+    const gentle = hand.pull >= 1 && (!hand.asked || pos.distanceTo(hand.asked) < dt * 1.5);
+    hand.asked = pos.clone();
+    const solid = solidPose(b.body, hand.goalPos, pos, quat, gentle, !b.item);
+    hand.goalPos.copy(solid.pos);   // the physics loop steers the prop here
+    hand.goalQuat.copy(solid.quat);
+    hand.history.push({ time, pos: solid.pos.clone(), quat: solid.quat.clone() });
     while (hand.history.length > 1 && time - hand.history[0].time > 80) hand.history.shift();
   }
 }
@@ -3327,6 +3620,7 @@ function tick(time) {
   updateGravity(dt);
   updatePhys(dt);
   updateHammer(dt);
+  updateLooseNails(dt);
   updateItems(dt);
   updatePreview();
   updateVignette(dt);
@@ -3347,7 +3641,8 @@ function tick(time) {
         playerBody.velocity.set(playerBody.velocity.x, 0, playerBody.velocity.z);
       }
       driveCarried(dt / 3);
-      // the world already pulls with G, so this is the fall the player really feels
+      // You follow the gravity setting, but never less than the moon's, or a jump would never end
+      playerBody.force.y -= playerBody.mass * Math.max(9.82 * GRAVITY.moon - G, 0);
       world.step(dt / 3);
       breakWelds();
       unstick();
