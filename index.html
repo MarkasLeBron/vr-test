@@ -17,7 +17,7 @@
 </script>
 </head>
 <body>
-<div id="info">Left stick: walk &nbsp; Right stick: snap turn &nbsp; A: jump<br>Tool gun: hold Grip at your right hip, Trigger to shoot, right stick up/down rotates<br>Gravity gun: hold Grip at your left hip, Trigger to grab, Trigger again to launch<br>Physics gun: hold Grip behind your back at belt height, hold Trigger to carry, stick up/down reels, Y/B freezes<br>Hammer: hold Grip at the front of your belt and swing &nbsp; Guns: hold Grip, Trigger fires<br>Grenade: grab its ring with your other hand and pull &nbsp; C4: throw it, then use the Detonator<br>Other hand: point at the menu and pull Trigger to choose<br>Grip or Trigger: grab what you touch &nbsp; Hold Y/B: pull in what you point at<br>X: clear everything &nbsp; Y (nothing in range): stand ragdolls up<br>Click left stick: options<br><b id="status">Loading...</b></div>
+<div id="info">Left stick: walk &nbsp; Right stick: snap turn &nbsp; A: jump<br>Tool gun: hold Grip at your right hip, Trigger to shoot, right stick up/down rotates<br>Gravity gun: hold Grip at your left hip, Trigger to grab, Trigger again to launch<br>Physics gun: hold Grip behind your back at belt height, hold Trigger to carry, stick up/down reels, Y/B freezes<br>Hammer: hold Grip at the front of your belt and swing (face drives nails in, back pulls them out) &nbsp; Guns: hold Grip, Trigger fires<br>Grenade: grab its ring with your other hand and pull &nbsp; C4: throw it, then use the Detonator<br>Other hand: point at the menu and pull Trigger to choose<br>Grip or Trigger: grab what you touch &nbsp; Hold Y/B: pull in what you point at<br>X: clear everything &nbsp; Y (nothing in range): stand ragdolls up<br>Click left stick: options<br><b id="status">Loading...</b></div>
 <script>
   // Shows problems on screen instead of leaving it black
   const say = t => { document.getElementById('status').textContent = t; };
@@ -65,7 +65,7 @@ const SANDBOX = [
     ['ragWeight', 'Ragdoll fall', ['floaty', 'normal', 'heavy'], 'normal'],
     ['ragStrength', 'Ragdoll muscles', ['limp', 'normal', 'strong'], 'normal'],
     ['nails', 'Nail welds', ['weak', 'normal', 'strong', 'unbreakable'], 'normal'],
-    ['nailLength', 'Nail length', ['15cm', '30cm', '50cm'], '30cm'],
+    ['nailLength', 'Nail length past target', ['15cm', '30cm', '50cm'], '30cm'],
     ['fuse', 'Grenade fuse', ['2s', '4s', '6s'], '4s'],
     ['maxProps', 'Prop limit', ['30', '50', '80'], '50'],
     ['maxRagdolls', 'Ragdoll limit', ['1', '3', '5'], '3']
@@ -188,7 +188,7 @@ function impact(body, e) {
 const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.82, 0) });
 const GRAVITY = { off: 0, moon: 0.17, low: 0.5, normal: 1, high: 2 };
 let G = 9.82; // how hard things are pulled down right now
-world.solver.iterations = 20;
+world.solver.iterations = 35;
 world.defaultContactMaterial.friction = 0.5;
 world.defaultContactMaterial.restitution = 0.15;
 
@@ -380,7 +380,12 @@ floor.receiveShadow = true;
 // How high the solid ground is under a point
 function groundHeight(x, z, from) {
   let best = 0;
-  for (const s of statics) {
+  // The map, and props you can stand on (one being carried does not count)
+  const solids = [
+    ...statics.map(s => ({ body: s.body, half: s.half })),
+    ...props.filter(p => !p.holder).map(p => ({ body: p.body, half: p.half }))
+  ];
+  for (const s of solids) {
     const b = s.body, p = b.position;
     if (Math.hypot(x - p.x, z - p.z) > s.half.length()) continue;
     const inv = toQ(b.quaternion).invert();
@@ -1224,6 +1229,8 @@ const exists = body => world.bodies.includes(body);
 function weld(a, b) {
   const c = new CANNON.LockConstraint(a, b);
   c.collideConnected = false;
+  // Stiff, so a weld does not flex under load or along a long chain
+  for (const eq of c.equations) { eq.stiffness = 1e9; eq.relaxation = 2; }
   world.addConstraint(c);
   const w = { a, b, c };
   welds.push(w);
@@ -1328,31 +1335,73 @@ function breakWelds() {
   }
 }
 
+// How close a hammer must come to a nail head to strike it, and how close a new nail may start to another
+const NAIL_HIT = 0.03, NAIL_SPACING = 0.05, NAIL_HEAD_OFFSET = 0.012;
+
+// The head sits just above the surface and the shaft runs into the object; the head rises as a nail is pulled out
 function placeNail(n) {
   const q = toQ(n.body.quaternion);
   const d = n.dir.clone().applyQuaternion(q);
   const surface = n.local.clone().applyQuaternion(q).add(toV(n.body.position));
-  const showing = Math.max(0.065 * (1 - n.depth / n.length), 0.006); // the head sinks with each hit
-  n.mesh.position.copy(surface).addScaledVector(d, -showing); // the mesh starts at the nail's head
+  const out = NAIL_HEAD_OFFSET + Math.max(n.start - n.depth, 0);
+  n.mesh.position.copy(surface).addScaledVector(d, -out);
   n.mesh.quaternion.setFromUnitVectors(Y, d);
+  const len = out + n.depth; // from the head to the tip
+  n.shaft.scale.y = len;
+  n.shaft.position.y = len / 2;
 }
 
+// The body a hit landed on: a prop, a ragdoll part, the map or the floor
+const hitBody = hit => hit.body || (hit.prop || hit.part).body;
+
+// How far a nail would travel into the struck object, from the hit point to its far side
+function thicknessAt(hit, body, dir) {
+  const s = body.shapes[0];
+  const half = hit.prop?.half || s?.halfExtents || (s?.radius ? V(s.radius, s.radius, s.radius) : null);
+  if (!half) return 0.3; // the ground has no far side, so it gets a fixed depth
+  const inv = toQ(body.quaternion).invert();
+  const o = hit.world.clone().sub(toV(body.position)).applyQuaternion(inv);
+  const d = dir.clone().applyQuaternion(inv);
+  let far = Infinity;
+  for (const k of ['x', 'y', 'z']) {
+    if (Math.abs(d[k]) < 1e-9) continue;
+    far = Math.min(far, (d[k] > 0 ? half[k] - o[k] : -half[k] - o[k]) / d[k]);
+  }
+  return Number.isFinite(far) ? Math.max(far, 0) : 0.3;
+}
+
+// A new nail: as long as the object it goes into, plus the setting's extra length, pointing into the face that was struck
 function newNail(hit) {
-  const body = (hit.prop || hit.part).body;
-  const length = NAIL_LENGTH[settings.nailLength];
+  const body = hitBody(hit);
+  const inverse = toQ(body.quaternion).invert();
+  const inward = hit.normal.clone().negate();
+  const thickness = thicknessAt(hit, body, inward);
+  const length = thickness + NAIL_LENGTH[settings.nailLength];
   const mesh = new THREE.Group(), iron = new THREE.MeshLambertMaterial({ color: 0xd5dbe2, emissive: 0x222222 });
-  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.003, 0.09, 8), iron);
-  shaft.position.y = 0.045;
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.003, 1, 8), iron); // scaled to the nail in placeNail
   mesh.add(shaft, new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.007, 12), iron));
   scene.add(mesh);
-  const inverse = toQ(body.quaternion).invert();
-  const nail = { body, local: hit.local.clone(), dir: hit.normal.clone().negate().applyQuaternion(inverse),
-    length, depth: Math.min(0.03, length), mesh, weld: null, owner: hit.part?.ragdoll || hit.prop };
+  const start = Math.min(0.03, length);
+  const nail = {
+    body, shaft, mesh, thickness, length, start, depth: start, weld: null,
+    local: hit.world.clone().sub(toV(body.position)).applyQuaternion(inverse),
+    dir: inward.applyQuaternion(inverse),
+    owner: hit.part?.ragdoll || hit.prop || null
+  };
   nails.push(nail);
   if (nails.length > 60) removeNail(nails[0]);
   placeNail(nail);
   remember(() => removeNail(nail));
   return nail;
+}
+
+// The back of the hammer draws a nail out; once it is clear of the object, the nail is gone
+function pullNail(n) {
+  n.depth -= 0.045;
+  n.body.wakeUp();
+  if (n.depth <= 0.005) { removeNail(n); return; }
+  if (n.weld && n.depth < n.thickness) { unweld(n.weld); n.weld = null; }
+  placeNail(n);
 }
 
 // Has the tip gone right through into something else? Then join the two.
@@ -1362,9 +1411,10 @@ function nailReach(n) {
   const d = n.dir.clone().applyQuaternion(q);
   const from = n.local.clone().applyQuaternion(q).add(toV(n.body.position));
   const behind = raycast(from, d, n.depth, { margin: 0,
-    skip: body => body === n.body || (n.owner.parts && n.owner.parts.some(p => p.body === body)) });
+    skip: body => body === n.body || (n.owner?.parts && n.owner.parts.some(p => p.body === body)) });
   if (!behind) return;
-  const other = behind.body || (behind.prop || behind.part).body;
+  const other = hitBody(behind);
+  if (other.mass === 0 && n.body.mass === 0) return; // two fixed things: nothing to join
   n.weld = weld(n.body, other);
   n.weld.breakable = true;
   play('weld', from);
@@ -1551,7 +1601,7 @@ function updateItems(dt) {
 // ---------- Keeping things from getting stuck ----------
 // Steer a carried body towards a pose. Walls and other objects still push back.
 function drive(body, goalPos, goalQuat, h) {
-  const v = goalPos.clone().sub(toV(body.position)).multiplyScalar(0.5 / h).clampLength(0, 8);
+  const v = goalPos.clone().sub(toV(body.position)).multiplyScalar(0.5 / h).clampLength(0, 30);
   for (const c of world.contacts) {
     const side = c.bi === body ? 1 : c.bj === body ? -1 : 0;
     const other = side === 1 ? c.bj : c.bi;
@@ -1654,8 +1704,7 @@ function turnRig(angle) {
   rig.position.sub(head).applyAxisAngle(Y, angle).add(head);
   rig.rotation.y += angle;
   rig.updateMatrixWorld(true);
-  for (const hand of hands) hand.proxy = null;
-}
+  }
 
 function updatePlayer(dt) {
   walk.set(0, 0, 0);
@@ -1849,16 +1898,19 @@ const TOOL_SPOTS = {
 function blockHand(hand) {
   const m = hand.model;
   const goal = m.root.getWorldPosition(V());
-  if (!hand.proxy || hand.proxy.distanceTo(goal) > 1.2) hand.proxy = goal.clone();
+  if (!hand.proxy || hand.proxy.distanceTo(goal) > 20) hand.proxy = goal.clone(); // only a 20 m jump starts again
   const spots = m.touch.map(o => [o.getWorldPosition(V()).sub(goal), o.userData.radius]);
   if (hand.gun) {
     const q = m.root.getWorldQuaternion(new THREE.Quaternion());
     for (const [x, y, z, r] of TOOL_SPOTS[hand.gun])
       spots.push([V(x + m.side * 0.027, y, z - 0.03).applyQuaternion(q), r]);
   }
-  const near = statics.filter(s => goal.distanceTo(s.pos) < s.radius + 1.3);
-  const steps = clamp(Math.ceil(hand.proxy.distanceTo(goal) / 0.02), 1, 40);
-  const stride = goal.clone().sub(hand.proxy).divideScalar(steps); // small fixed steps cannot jump a wall
+  // Sweep the whole way from where the hand was to where it is, so a fast move cannot jump a wall
+  const path = goal.clone().sub(hand.proxy), length = path.length();
+  const mid = hand.proxy.clone().add(goal).multiplyScalar(0.5);
+  const near = statics.filter(s => mid.distanceTo(s.pos) < s.radius + length / 2 + 1.3);
+  const steps = clamp(Math.ceil(length / 0.02), 1, 1000);
+  const stride = path.divideScalar(steps);
   for (let i = 0; i < steps; i++) {
     hand.proxy.add(stride);
     for (const [offset, r] of spots) {
@@ -2790,6 +2842,9 @@ hammerPiece(new THREE.BoxGeometry(0.042, 0.042, 0.13), metal, 0, 0.17, -0.04);  
 const hammerFace = new THREE.Object3D();
 hammerFace.position.set(0, 0.17, -0.11);
 hammer.add(hammerFace);
+const hammerBack = new THREE.Object3D();
+hammerBack.position.set(0, 0.17, 0.03); // the claw side, for pulling nails out
+hammer.add(hammerBack);
 const hammerHolster = new THREE.Group();
 rig.add(hammerHolster);
 const hammerLeather = leather.clone();
@@ -2821,39 +2876,52 @@ function updateHammer(dt) {
   const hand = hammerHand;
   if (!hand || dt <= 0) return;
   hammer.updateWorldMatrix(true, true);
-  const at = hammerFace.getWorldPosition(V());
-  const local = rig.worldToLocal(at.clone()); // so walking doesn't count
+  // Measured relative to you, so walking does not count as a swing
+  const now = {
+    face: rig.worldToLocal(hammerFace.getWorldPosition(V())),
+    back: rig.worldToLocal(hammerBack.getWorldPosition(V()))
+  };
   const last = hand.strike;
-  hand.strike = local;
+  hand.strike = now;
   hand.strikeWait = Math.max((hand.strikeWait || 0) - dt, 0);
   if (!last || hand.strikeWait > 0) return;
-  const move = local.clone().sub(last).applyQuaternion(rig.quaternion);
-  const speed = move.length() / dt;
-  if (speed < 0.8 || speed > 40) return;
-  const from = at.clone().sub(move), dir = move.clone().normalize();
 
-  // Nail heads first: anything near the path of this swing
-  const path = new THREE.Line3(from, at), closest = V();
-  let nail = nails.find(n => {
-    const head = n.mesh.position;
-    return path.closestPointToPoint(head, true, closest).distanceTo(head) < 0.075;
-  });
-  if (nail) driveNail(nail, speed > 2.5);
-  else {
-    const reach = move.length() + 0.05;
-    const hit = raycast(from, dir, reach, { margin: 0.01 });
-    if (!hit || !(hit.prop || hit.part)) return;
-    // Hitting right next to a nail counts as hitting that nail
-    nail = nails.find(n => n.mesh.position.distanceTo(hit.world) < 0.09);
-    if (nail) driveNail(nail, speed > 2.5);
-    else {
-      nail = newNail(hit);
-      nailReach(nail);
+  // Where one part of the head went during this moment
+  const swing = part => {
+    const from = rig.localToWorld(last[part].clone()), to = rig.localToWorld(now[part].clone());
+    return { from, to, speed: from.distanceTo(to) / dt };
+  };
+  const face = swing('face'), back = swing('back');
+  const moving = s => s.speed >= 0.8 && s.speed <= 40;
+  const nailOn = s => nails.find(n => segmentPointDistance(s.from, s.to, n.mesh.position) < NAIL_HIT);
+  let struck = false;
+
+  // The back pulls a nail out; the face drives a nail in
+  const pulled = moving(back) ? nailOn(back) : null;
+  if (pulled) { pullNail(pulled); struck = true; }
+  const driven = moving(face) ? nailOn(face) : null;
+  if (driven) { driveNail(driven, face.speed > 2.5); struck = true; }
+
+  // Otherwise the face meets a surface and starts a new nail there, unless another nail is already touching that spot
+  if (!struck && moving(face)) {
+    const dir = face.to.clone().sub(face.from);
+    const hit = raycast(face.from, dir.clone().normalize(), dir.length() + 0.05, { margin: 0.01 });
+    if (hit && !nails.some(n => n.mesh.position.distanceTo(hit.world) < NAIL_SPACING)) {
+      nailReach(newNail(hit));
+      struck = true;
     }
   }
+  if (!struck) return;
   hand.strikeWait = 0.22;
-  play('hammer', at);
+  play('hammer', face.to);
   buzz(hand, 1, 50);
+}
+
+// Closest distance from a point to the straight path between two points
+function segmentPointDistance(a, b, p) {
+  const ab = b.clone().sub(a);
+  const t = clamp(p.clone().sub(a).dot(ab) / Math.max(ab.lengthSq(), 1e-12), 0, 1);
+  return a.clone().addScaledVector(ab, t).distanceTo(p);
 }
 
 // ---------- Belt ----------
@@ -3227,6 +3295,8 @@ function updateHands(time, dt) {
     else if (hand.pullTo) { hand.offset.setPosition(hand.pullTo); hand.pullTo = null; }
     target.multiplyMatrices(hand.grip.matrixWorld, hand.offset).decompose(pos, quat, scale);
     }
+    // follow where the hand is allowed to be, so the prop does not reach through walls
+    if (hand.proxy) pos.add(hand.proxy.clone().sub(hand.grip.getWorldPosition(V())));
     hand.goalPos.copy(pos);   // the physics loop steers the prop here
     hand.goalQuat.copy(quat);
     hand.history.push({ time, pos: pos.clone(), quat: quat.clone() });
@@ -3277,7 +3347,7 @@ function tick(time) {
         playerBody.velocity.set(playerBody.velocity.x, 0, playerBody.velocity.z);
       }
       driveCarried(dt / 3);
-      playerBody.force.y -= playerBody.mass * (9.82 - G);
+      // the world already pulls with G, so this is the fall the player really feels
       world.step(dt / 3);
       breakWelds();
       unstick();
