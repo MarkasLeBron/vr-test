@@ -63,7 +63,7 @@ const SANDBOX = [
   ['World', [
     ['gravity', 'Gravity', ['off', 'moon', 'low', 'normal', 'high'], 'normal'],
     ['ragWeight', 'Ragdoll fall', ['floaty', 'normal', 'heavy'], 'normal'],
-    ['ragStrength', 'Ragdoll muscles', ['limp', 'normal', 'strong'], 'normal'],
+    ['ragStrength', 'Ragdoll strength', ['limp', 'x1', 'x2', 'x3', 'x5', 'x8'], 'x3'],
     ['nails', 'Nail welds', ['weak', 'normal', 'strong', 'unbreakable'], 'normal'],
     ['nailLength', 'Nail max length', ['5cm', '10cm', '15cm'], '15cm'],
     ['fuse', 'Grenade fuse', ['2s', '4s', '6s'], '4s'],
@@ -76,6 +76,8 @@ const SANDBOX = [
     ['ragBackup', 'Calls backup', ['off', 'nearby', 'everyone'], 'nearby'],
     ['ragArms', 'Ragdoll weapons', ['fists', 'melee', 'all'], 'all'],
     ['ragDamage', 'Hurt to you', ['off', 'low', 'normal', 'high'], 'normal'],
+    ['ragFlee', 'Runs away when', ['never', 'badly hurt', 'hurt', 'any injury'], 'hurt'],
+    ['ragNerve', 'Stays if backup', ['1', '2', '3', '5'], '2'],
     ['gore', 'Gore', ['off', 'on', 'extreme'], 'on']
   ]],
   ['Melee force', [forceRow('fPunch', 'Punch'), forceRow('fBat', 'Bat'), forceRow('fSword', 'Sword'),
@@ -86,6 +88,9 @@ const SANDBOX = [
 const sandboxRows = SANDBOX.flatMap(page => page[1]);
 for (const [key, , , start] of sandboxRows) settings[key] = start;
 const force = key => parseFloat(settings[key].slice(1));
+// How much stronger than a plain ragdoll they are: muscles, toughness and how hard they hit
+const ragPower = () => settings.ragStrength === 'limp' ? 0.35 : parseFloat(settings.ragStrength.slice(1));
+const PLAYER_SPEED = 2.4; // metres per second, for you and for a sprinting ragdoll
 try { Object.assign(settings, JSON.parse(localStorage.getItem('sandbox-settings') || '{}')); } catch {}
 // A choice saved by an older version may no longer exist
 for (const [key, , values, start] of sandboxRows) if (!values.includes(settings[key])) settings[key] = start;
@@ -96,6 +101,7 @@ function useBalanced(on) {
   if (on && !stash) {
     stash = {};
     for (const [key, , , start] of sandboxRows) if (key !== 'gore') { stash[key] = settings[key]; settings[key] = start; }
+    settings.ragStrength = 'x1'; // the games stay balanced around plain strength
   } else if (!on && stash) { Object.assign(settings, stash); stash = null; }
 }
 
@@ -555,6 +561,171 @@ function pushOut(p, r, near) {
   return p;
 }
 
+// ---------- Pathfinding ----------
+// The map is cut into half-metre squares. Each square knows the heights you can stand at
+// (ground, ramps, decks, roofs), so routes can go up and over as well as round.
+const CELL = 0.5, CELLS = MAP * 4, STEP_UP = 0.3;
+const cellOf = v => clamp(Math.floor((v + MAP) / CELL), 0, CELLS - 1);
+const middleOf = i => (i + 0.5) * CELL - MAP;
+
+function navGrid(of) {
+  if (of.nav) return of.nav;
+  const tops = new Map(), spans = new Map();
+  const note = (map, key, value) => { const list = map.get(key); if (list) list.push(value); else map.set(key, [value]); };
+  const down = V(0, -1, 0);
+  for (const s of of.statics) {
+    const axes = axesOf(s.q);
+    const ex = reachAlong(axes, s.half, X), ez = reachAlong(axes, s.half, V(0, 0, 1));
+    const box = { c: s.pos, q: s.q, h: s.half };
+    for (let i = cellOf(s.pos.x - ex - 0.25); i <= cellOf(s.pos.x + ex + 0.25); i++)
+      for (let k = cellOf(s.pos.z - ez - 0.25); k <= cellOf(s.pos.z + ez + 0.25); k++)
+        for (const [ox, oz] of [[0, 0], [-0.22, -0.22], [0.22, -0.22], [-0.22, 0.22], [0.22, 0.22], [0, -0.22], [0, 0.22], [-0.22, 0], [0.22, 0]]) {
+          const t = slab(V(middleOf(i) + ox, 50, middleOf(k) + oz), down, box);
+          if (!t) continue;
+          const key = i * CELLS + k;
+          note(spans, key, [50 - t.far, 50 - t.near]);
+          if (!ox && !oz && t.normal.y > 0.7) note(tops, key, 50 - t.near);
+        }
+  }
+  const levelsAt = new Map();
+  const heights = key => {
+    let list = levelsAt.get(key);
+    if (list) return list;
+    const solidHere = spans.get(key) || [];
+    list = [0, ...(tops.get(key) || [])].filter(y => !solidHere.some(([low, high]) => high > y + 0.35 && low < y + 1.4))
+      .sort((a, b) => a - b).filter((y, i, all) => !i || y - all[i - 1] > 0.05).slice(0, 8);
+    levelsAt.set(key, list);
+    return list;
+  };
+  return of.nav = { heights };
+}
+
+// The level in this square that can be stepped to from height y, or -1
+function stepTo(nav, i, k, y) {
+  if (i < 0 || k < 0 || i >= CELLS || k >= CELLS) return -1;
+  const list = nav.heights(i * CELLS + k);
+  for (let n = list.length - 1; n >= 0; n--) if (Math.abs(list[n] - y) <= STEP_UP) return n; // the higher, so ramps are taken
+  return -1;
+}
+
+// Can it walk dead straight from a (at height a.y) to b?
+function straight(nav, a, b, costly) {
+  const length = Math.hypot(b.x - a.x, b.z - a.z);
+  const steps = Math.ceil(length / 0.25);
+  const side = V(-(b.z - a.z), 0, b.x - a.x).setLength(0.2);
+  let y = a.y;
+  for (let n = 1; n <= steps; n++) {
+    const x = a.x + (b.x - a.x) * n / steps, z = a.z + (b.z - a.z) * n / steps;
+    const i = cellOf(x), k = cellOf(z), level = stepTo(nav, i, k, y);
+    if (level < 0 || costly.has(i * CELLS + k)) return false;
+    y = nav.heights(i * CELLS + k)[level];
+    if (stepTo(nav, cellOf(x + side.x), cellOf(z + side.z), y) < 0 ||
+        stepTo(nav, cellOf(x - side.x), cellOf(z - side.z), y) < 0) return false;
+  }
+  return Math.abs(y - b.y) <= STEP_UP * 2;
+}
+
+// Squares with something heavy in them. Routes go round if they can, and through if not.
+function clutter(ignore) {
+  const set = new Set();
+  for (const p of props) {
+    if (p === ignore || p.holder || p.rag || (!p.frozen && p.mass < 3)) continue;
+    const r = Math.max(p.half.x, p.half.z), at = p.body.position;
+    for (let i = cellOf(at.x - r); i <= cellOf(at.x + r); i++)
+      for (let k = cellOf(at.z - r); k <= cellOf(at.z + r); k++) set.add(i * CELLS + k);
+  }
+  return set;
+}
+
+const AROUND = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, 1.414], [1, -1, 1.414], [-1, 1, 1.414], [-1, -1, 1.414]];
+
+// A* search. Returns a list of points to walk through, or as near as it could get.
+function findPath(start, goal, costly, limit = 5000) {
+  const nav = navGrid(level);
+  const nearestLevel = (i, k, y) => {
+    let best = -1;
+    nav.heights(i * CELLS + k).forEach((h, n, all) => { if (best < 0 || Math.abs(h - y) < Math.abs(all[best] - y)) best = n; });
+    return best;
+  };
+  const si = cellOf(start.x), sk = cellOf(start.z), gi = cellOf(goal.x), gk = cellOf(goal.z);
+  const goalLevel = nearestLevel(gi, gk, goal.y);
+  const goalY = goalLevel < 0 ? goal.y : nav.heights(gi * CELLS + gk)[goalLevel];
+  const estimate = (i, k, y) => {
+    const a = Math.abs(i - gi), b = Math.abs(k - gk);
+    return Math.max(a, b) + 0.414 * Math.min(a, b) + Math.abs(y - goalY) * 4;
+  };
+  const first = { i: si, k: sk, y: start.y, g: 0, from: null };
+  first.h = estimate(si, sk, start.y);
+  const open = [first], seen = new Map();
+  const push = node => {
+    let n = open.length;
+    open.push(node);
+    while (n) {
+      const up = (n - 1) >> 1;
+      if (open[up].g + open[up].h <= node.g + node.h) break;
+      open[n] = open[up]; n = up;
+    }
+    open[n] = node;
+  };
+  const pop = () => {
+    const top = open[0], last = open.pop();
+    if (open.length) {
+      let n = 0;
+      for (;;) {
+        let c = n * 2 + 1;
+        if (c >= open.length) break;
+        if (c + 1 < open.length && open[c + 1].g + open[c + 1].h < open[c].g + open[c].h) c++;
+        if (open[c].g + open[c].h >= last.g + last.h) break;
+        open[n] = open[c]; n = c;
+      }
+      open[n] = last;
+    }
+    return top;
+  };
+  let best = first, count = 0;
+  while (open.length && count++ < limit) {
+    const node = pop();
+    if (node.h < best.h) best = node;
+    if (node.i === gi && node.k === gk && Math.abs(node.y - goalY) <= STEP_UP) { best = node; break; }
+    for (const [di, dk, cost] of AROUND) {
+      const i = node.i + di, k = node.k + dk, n = stepTo(nav, i, k, node.y);
+      if (n < 0) continue;
+      // no cutting corners
+      if (di && dk && (stepTo(nav, i, node.k, node.y) < 0 || stepTo(nav, node.i, k, node.y) < 0)) continue;
+      const id = (i * CELLS + k) * 8 + n;
+      const g = node.g + cost + (costly.has(i * CELLS + k) ? 8 : 0);
+      if (seen.has(id) && seen.get(id) <= g) continue;
+      seen.set(id, g);
+      const y = nav.heights(i * CELLS + k)[n];
+      push({ i, k, y, g, h: estimate(i, k, y), from: node });
+    }
+  }
+  const path = [];
+  for (let node = best; node.from; node = node.from) path.push(V(middleOf(node.i), node.y, middleOf(node.k)));
+  return path.reverse();
+}
+
+let searches = 0; // only a few long searches each frame, so the headset keeps up
+
+// The point to head for next on the way from "from" to "goal" (both at floor height)
+function steer(ai, from, goal, dt) {
+  const nav = navGrid(level);
+  const costly = clutter(ai.seeking);
+  ai.replan -= dt;
+  if (straight(nav, from, goal, costly)) { ai.path = null; return goal; }
+  if ((ai.replan <= 0 || !ai.path) && searches < 2) {
+    searches++;
+    ai.path = findPath(from, goal, costly);
+    ai.replan = 0.6 + Math.random() * 0.4;
+  }
+  const path = ai.path;
+  if (!path || !path.length) return goal;
+  while (path.length > 1 && Math.hypot(path[0].x - from.x, path[0].z - from.z) < 0.45) path.shift();
+  // Cut across to the furthest point that can be seen
+  for (let n = Math.min(path.length - 1, 8); n > 0; n--) if (straight(nav, from, path[n], costly)) return path[n];
+  return path[0];
+}
+
 // ---------- Sky and light ----------
 const SKIES = {
   day:    { top: 0x4f8fd6, low: 0xbcd8ee, sun: 0xfff2dc, power: 1.6, fill: 1.3, at: [8, 16, 5] },
@@ -831,6 +1002,7 @@ function centreOfMass() {
   const c = V(), v = V();
   let m = 0;
   for (const p of parts) {
+    if (p.gone) continue;
     c.addScaledVector(toV(p.body.position), p.mass);
     v.addScaledVector(toV(p.body.velocity), p.mass);
     m += p.mass;
@@ -852,7 +1024,7 @@ function setState(state) {
 
 // Something hit the ragdoll: go weak for a moment and hold the sore spot
 function hurt(part, amount) {
-  brain.muscle = Math.min(brain.muscle, clamp(1 - amount * 0.12, 0.25, 1));
+  brain.muscle = Math.min(brain.muscle, clamp(1 - amount * 0.12 / Math.max(ragPower(), 1), 0.25, 1));
   if (/hand|foreArm|upperArm|foot|shin/.test(part.name)) return;
   const local = toQ(part.body.quaternion).invert();
   brain.clutch = { part, side: brain.lastSide === 'L' ? 'R' : 'L', time: 1.4,
@@ -861,7 +1033,7 @@ function hurt(part, amount) {
 
 function think(dt) {
   brain.time += dt;
-  brain.muscle = Math.min(1, brain.muscle + dt * 0.7);
+  brain.muscle = Math.min(1, brain.muscle + dt * 0.7 * Math.max(ragPower(), 1));
   if (brain.clutch && (brain.clutch.time -= dt) <= 0) brain.clutch = null;
   brain.stumble = Math.max(brain.stumble - dt, 0);
   brain.push = Math.max(brain.push - dt * 5, 0);
@@ -878,7 +1050,11 @@ function think(dt) {
   const floorSpeed = pelvis.velocity.length();
   const capture = flat(c).addScaledVector(flat(v), 0.25); // where it needs a foot
   const middle = brain.plant.L.clone().add(brain.plant.R).multiplyScalar(0.5);
-  const lean = capture.clone().sub(middle);
+  // Sprinting is driven directly, so leaning far ahead of its feet is not falling over
+  const running = !!brain.ai?.running && brain.ai.walking && brain.state === 'stand' && brain.stumble <= 0.3;
+  if (brain.ran && !running && brain.state === 'stand') plantFeet();
+  brain.ran = running;
+  const lean = running ? V() : capture.clone().sub(middle);
   const lifted = isHeld() && pos.y > STAND_Y + 0.25;
 
   // Change what it is doing
@@ -933,7 +1109,7 @@ function think(dt) {
     const goingTo = brain.ai?.target || player;
     let turn = Math.atan2(goingTo.x - pos.x, goingTo.z - pos.z) + (brain.ai?.detour || 0) - brain.yaw;
     turn = Math.atan2(Math.sin(turn), Math.cos(turn));
-    const quick = brain.ai ? 3 : 1.2;
+    const quick = brain.ai?.running ? 7 : brain.ai ? 3 : 1.2;
     brain.yaw += clamp(turn, -quick * dt, quick * dt);
   }
   const face = yawQ(brain.yaw);
@@ -944,8 +1120,9 @@ function think(dt) {
   let creeping = false;
   if (crawling) {
     const gap = Math.hypot(player.x - pos.x, player.z - pos.z);
-    creeping = brain.ai ? gap > 1.1 : gap < 8;
-    const heading = Math.atan2(player.x - pos.x, player.z - pos.z) + (brain.ai ? 0 : Math.PI);
+    const after = brain.ai && !brain.ai.fleeing;
+    creeping = after ? gap > 1.1 : gap < (brain.ai ? 20 : 8);
+    const heading = Math.atan2(player.x - pos.x, player.z - pos.z) + (after ? 0 : Math.PI);
     if (creeping || brain.ai) {
       const turn = Math.atan2(Math.sin(heading - brain.yaw), Math.cos(heading - brain.yaw));
       brain.yaw += clamp(turn, -1.5 * dt, 1.5 * dt);
@@ -954,7 +1131,14 @@ function think(dt) {
   }
 
   // Stumbling steps to stay balanced, or walking somewhere on purpose
-  if (standing && brain.ai?.walking && brain.stumble <= 0.3) {
+  if (running) {
+    brain.gait = (brain.gait || 0) + dt * 9;
+    brain.step = null;
+    for (const s of ['L', 'R']) {
+      const a = brain.gait + (s === 'L' ? 0 : Math.PI);
+      brain.plant[s].copy(flat(pos)).add(sideOf(s)).addScaledVector(f, 0.12 + Math.sin(a) * 0.38 * S);
+    }
+  } else if (standing && brain.ai?.walking && brain.stumble <= 0.3) {
     if (!brain.step) {
       const side = brain.lastSide === 'L' ? 'R' : 'L';
       const to = flat(pos).addScaledVector(f, brain.ai.stride).add(sideOf(side));
@@ -1010,6 +1194,11 @@ function think(dt) {
     const low = Math.min(under('L').y, under('R').y);
     root.p.y = STAND_Y - Math.max(ground - low, 0) * 0.8 - (brain.step ? 0.06 : 0.01) - (1 - brain.muscle) * 0.25;
     root.p.y -= (brain.ai?.crouch || 0) * 0.5 * S;
+    if (running) { // the body goes where it is heading; the legs keep up
+      root.p.x = pos.x;
+      root.p.z = pos.z;
+      root.p.y = STAND_Y - 0.04;
+    }
     root.q.copy(face);
   } else if (crawling) {
     // Flat on its front, heaving forward with each pull of an arm
@@ -1031,7 +1220,7 @@ function think(dt) {
 
   // Spine and head
   const bend = standing ? clamp(-lean.dot(f) * 0.5, -0.25, 0.25) : brain.state === 'fall' ? 0.15 : 0;
-  const curl = crawling ? -0.2 : bend + (1 - brain.muscle) * 0.35 + wobble * 0.3 + (brain.ai?.crouch || 0) * 1.2;
+  const curl = crawling ? -0.2 : running ? 0.25 : bend + (1 - brain.muscle) * 0.35 + wobble * 0.3 + (brain.ai?.crouch || 0) * 1.2;
   place('abdomen', root.q.clone().multiply(euler(curl * 0.5, 0, 0)));
   place('chest', pose.abdomen.q.clone().multiply(euler(curl * 0.5, 0, 0)));
   const look = player.clone().sub(jointPos('head')).applyQuaternion(pose.chest.q.clone().invert());
@@ -1047,6 +1236,7 @@ function think(dt) {
     if (standing || brain.state === 'getup') {
       goal = brain.plant[s].clone();
       goal.y = under(s).y + 0.01 + 0.09 * S + (brain.step?.side === s ? Math.sin(Math.PI * Math.min(brain.step.t, 1)) * 0.18 : 0);
+      if (running) goal.y += Math.max(Math.cos(brain.gait + (s === 'L' ? 0 : Math.PI)), 0) * 0.28 * S;
     } else {
       // Kick while lifted, tuck while falling
       const kick = brain.state === 'lifted' ? Math.sin(brain.time * 9 + (s === 'L' ? 0 : Math.PI)) : 0;
@@ -1088,6 +1278,8 @@ function think(dt) {
       goal = brain.clutch.offset.clone().applyQuaternion(toQ(b.quaternion)).add(toV(b.position));
     }
     if (brain.ai && standing && brain.stumble <= 0.4) goal = brain.ai.arm(s, shoulder, face, player, S);
+    if (running && !(brain.ai.weapon && s === brain.ai.hand) && brain.ai.swing === null) // pumping arms
+      goal = local(0.08, -0.34, Math.sin(brain.gait + (s === 'L' ? Math.PI : 0)) * 0.32);
     if (crawling) { // hand over hand
       const a = (brain.crawl || 0) + (s === 'L' ? 0 : Math.PI);
       goal = V(sx * 0.14 * S, 0, (0.3 + Math.sin(a) * 0.22) * S).applyQuaternion(face).add(shoulder);
@@ -1105,7 +1297,8 @@ function think(dt) {
 function applyMuscles(h) {
   const state = brain.state;
   const m = brain.muscle;
-  const carry = state === 'fall' ? byName.pelvis.body.velocity : null;
+  const sprint = brain.ran ? V(Math.sin(brain.yaw), 0, Math.cos(brain.yaw)).multiplyScalar(PLAYER_SPEED * 1.2) : null; // a little extra for foot drag
+  const carry = state === 'fall' ? byName.pelvis.body.velocity : sprint;
   for (const p of parts) {
     if (p.frozen || p.severed || p.broken || hands.some(hand => hand.part === p)) continue;
     const t = pose[p.name], body = p.body;
@@ -1131,14 +1324,14 @@ function applyMuscles(h) {
       spinAccel = 30;
       lift = state === 'lifted' ? 0.4 : 0;
     }
-    const strength = { limp: 0.35, normal: 1, strong: 2 }[settings.ragStrength];
+    const strength = ragPower();
     accel *= strength; spinAccel *= strength; lift *= Math.min(strength, 1);
     if (isHeld()) { accel *= 0.4; spinAccel *= 0.6; lift *= 0.3; }
     if (limp() || accel === 0) continue;
 
     const want = t.p.clone().sub(toV(body.position)).multiplyScalar(14).sub(toV(body.velocity));
     // While falling, muscles only move limbs sideways, so they never slow the drop
-    if (carry) { want.x += carry.x; want.z += carry.z; want.y = 0; }
+    if (carry) { want.x += carry.x; want.z += carry.z; if (state === 'fall') want.y = 0; }
     want.clampLength(0, accel * h);
     body.velocity.x += want.x;
     body.velocity.y += want.y + G * lift * h;
@@ -1183,7 +1376,7 @@ function shove(part, velocity, limit = 4, hit = null) {
   velocity.clampLength(0, limit);
   if (hit?.kind === 'bullet') velocity.multiplyScalar(0.6);
   for (const p of parts) {
-    if (p.frozen || (p !== part && (p.severed || part.severed))) continue;
+    if (p.frozen || p.gone || (p !== part && (p.severed || part.severed))) continue;
     const k = p === part ? 0.9 : /pelvis|abdomen|chest|head/.test(p.name) ? 0.35 : 0.15;
     p.body.velocity.x += velocity.x * k;
     p.body.velocity.y += velocity.y * k * 0.3;
@@ -1197,7 +1390,8 @@ function shove(part, velocity, limit = 4, hit = null) {
   if (brain.state !== 'stand' && brain.state !== 'getup') return;
   // A really hard hit (or several quick ones, or a shot leg) knocks it down; a lighter one makes it stumble
   const leg = /thigh|shin|foot/.test(part.name);
-  if (strength >= 3.2 || brain.push > 5 || (leg && hit?.kind === 'bullet' && brain.health < 75)) {
+  const sturdy = Math.sqrt(Math.max(ragPower(), 1));
+  if (strength >= 3.2 * sturdy || brain.push > 5 * sturdy || (leg && hit?.kind === 'bullet' && brain.health < 75)) {
     setState('fall');
     brain.fallDir.copy(flat(velocity)).normalize();
     for (const p of parts) {
@@ -1227,9 +1421,10 @@ function damage(part, amount, kind, point, direction, along) {
     brain.bleed = Math.min(brain.bleed + (cuts ? dealt / 12 : 1), 14);
   }
   if (brain.dead) return;
-  brain.health -= dealt;
+  const taken = dealt / Math.max(ragPower(), 1); // strong ones are tougher
+  brain.health -= taken;
   if (brain.health <= 0) die();
-  else if (part.name === 'head' && dealt >= 24 || dealt >= 60) {
+  else if (part.name === 'head' && taken >= 24 || taken >= 60) {
     brain.out = clamp(3 + dealt / 8, brain.out, brain.ai ? Math.max(brain.out, 3) : 15); // knocked out
     brain.clutch = null;
     setState('fall');
@@ -1262,7 +1457,8 @@ function provoke() {
 // How much cutting it takes to take each piece off
 const SEVER = { head: 90, upperArm: 55, foreArm: 45, hand: 28, thigh: 90, shin: 65, foot: 35 };
 const below = name => [name, ...joints.filter(j => j.parentName === name).flatMap(j => below(j.name))];
-const usable = side => ['upperArm', 'foreArm', 'hand'].every(n => !byName[n + side].severed && !byName[n + side].broken);
+const usable = side => side === 'leg' ? !legsGone() :
+  ['upperArm', 'foreArm', 'hand'].every(n => !byName[n + side].severed && !byName[n + side].broken);
 
 function gore(part, amount, kind, point, direction) {
   if (settings.gore === 'off') return;
@@ -1310,24 +1506,53 @@ function sever(name, direction) {
   for (const p of parts) p.body.wakeUp();
   brain.bleed = 14;
   if (name === 'head') die();
-  else brain.health -= 15;
+  else brain.health -= 15 / Math.max(ragPower(), 1);
   if (brain.health <= 0) die();
 }
 
-// Flattened or broken: it stays on, but no longer works
+// Crushed: it bursts apart, along with everything hanging off it.
+// Bodies cannot be removed in the middle of a physics step, so it happens just after.
 function crush(part, point) {
-  if (part.broken) return;
+  if (part.broken || part.gone) return;
   part.broken = true;
-  for (const n of below(part.name)) byName[n].broken = true;
-  const head = part.name === 'head';
-  part.mesh.scale.set(head ? 1.18 : 1.12, head ? 0.6 : 0.95, head ? 1.18 : 0.6);
-  for (let i = 0; i < 4; i++) addWound(part, toV(part.body.position).add(V(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(0.3)), null, 'bruise');
-  if (head || settings.gore === 'extreme') {
-    spray(point, null, head ? 60 : 25);
-    brain.bleed = 12;
+  toBurst.push({ ragdoll, part, at: point.clone() });
+}
+
+function burst(part, at) {
+  if (part.gone) return;
+  // Only what is still attached: a hand already cut off stays where it fell
+  const still = name => [name, ...joints.filter(j => !j.cut && j.parentName === name).flatMap(j => still(j.name))];
+  const going = still(part.name).map(n => byName[n]);
+  const j = jointOf[part.name];
+  if (j && !j.cut) {
+    j.cut = true;
+    world.removeConstraint(constraints[joints.indexOf(j)]);
+    const parent = byName[j.parentName];
+    stump(parent, j.pivotP, j.pivotP.clone().sub(j.pivotC));
   }
-  play('squish', point);
-  if (head) die();
+  for (const p of going) {
+    const inner = jointOf[p.name];
+    if (inner && !inner.cut) { inner.cut = true; world.removeConstraint(constraints[joints.indexOf(inner)]); }
+    if (p.frozen) setPartFrozen(p, false);
+    for (const hand of hands) if (hand.part === p) release(hand);
+    for (const w of welds) // a blade stuck in it drops out
+      if (w.a === p.body || w.b === p.body) for (const prop of props)
+        if (prop.body === w.a || prop.body === w.b) { prop.stuck = false; prop.body.collisionFilterMask = 1; prop.body.wakeUp(); }
+    forget(p.body);
+    for (const list of [brain.wounds, brain.bruises])
+      for (let i = list.length - 1; i >= 0; i--) if (list[i].parent === p.mesh) removeWound(list.splice(i, 1)[0]);
+    p.severed = p.broken = p.gone = true;
+    const where = toV(p.body.position);
+    world.removeBody(p.body);
+    p.mesh.visible = false;
+    splatter(where, toV(p.body.velocity), blue.color, p.name === 'head' ? 18 : /thigh|upperArm|shin/.test(p.name) ? 12 : 8);
+  }
+  for (const p of parts) p.body.wakeUp();
+  brain.bleed = 14;
+  play('squish', at);
+  if (part.name === 'head') die();
+  else brain.health -= 30 / Math.max(ragPower(), 1);
+  if (brain.health <= 0) die();
 }
 
 // Eyes shut when knocked out, crosses when dead
@@ -1425,7 +1650,11 @@ function reset() {
   calmDown(ragdoll);
   brain.annoyed = 0;
   joints.forEach((j, i) => { if (j.cut) { j.cut = false; world.addConstraint(constraints[i]); } });
-  for (const p of parts) { p.severed = p.broken = false; p.trauma = null; p.mesh.scale.set(1, 1, 1); }
+  for (const p of parts) {
+    if (p.gone) { world.addBody(p.body); p.mesh.visible = true; }
+    p.severed = p.broken = p.gone = false;
+    p.trauma = null;
+  }
   blue.color.set(0x86a8ff);
   showEyes();
   for (const hand of hands) if (hand.part && parts.includes(hand.part)) release(hand);
@@ -1460,7 +1689,7 @@ function remove() {
 
 plantFeet();
 for (const p of parts) shadowed(p.mesh);
-const ragdoll = { parts, brain, height, size: S, usable, sever, crush, die, provoke, skin: blue, byName, think, applyMuscles, applyJointLimits, shove, damage, reset, remove, setPartFrozen };
+const ragdoll = { parts, brain, height, size: S, usable, sever, crush, burst, die, provoke, skin: blue, byName, think, applyMuscles, applyJointLimits, shove, damage, reset, remove, setPartFrozen };
 for (const p of parts) p.ragdoll = ragdoll;
 return ragdoll;
 }
@@ -1541,7 +1770,75 @@ function updateBlood(dt) {
   for (const p of pools) p.mesh.scale.setScalar(Math.min(p.size, p.mesh.scale.x + dt * 0.06));
 }
 
+// ----- Bloody chunks: simple flying bits, not full physics bodies -----
+const toBurst = [];
+const chunks = [];
+const CHUNKS = 240;
+const meatGeometry = new THREE.DodecahedronGeometry(1, 0);
+const boneGeometry = new THREE.CylinderGeometry(0.3, 0.3, 2.6, 6);
+const meatMaterial = new THREE.MeshLambertMaterial({ color: 0x8a1215, emissive: 0x220000, flatShading: true });
+const skinMaterials = new Map();
+
+function splatter(at, speed, skin, amount) {
+  const bloody = settings.blood === 'on';
+  const key = skin.getHex();
+  if (!skinMaterials.has(key)) skinMaterials.set(key, new THREE.MeshLambertMaterial({ color: key, flatShading: true }));
+  for (let i = 0; i < amount; i++) {
+    const bone = bloody && i % 6 === 5;
+    const mesh = new THREE.Mesh(bone ? boneGeometry : meatGeometry,
+      bone ? boneMaterial : bloody && i % 3 !== 0 ? meatMaterial : skinMaterials.get(key));
+    const size = bone ? 0.016 + Math.random() * 0.012 : 0.018 + Math.random() * 0.032;
+    mesh.scale.setScalar(size);
+    mesh.position.copy(at).add(V(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(0.12));
+    mesh.rotation.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
+    mesh.castShadow = true;
+    scene.add(mesh);
+    const velocity = V(Math.random() - 0.5, Math.random() - 0.15, Math.random() - 0.5).multiplyScalar(4.5)
+      .addScaledVector(speed, 0.4);
+    chunks.push({ mesh, velocity, size, age: 0, rest: false, ground: 0,
+      spin: V(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(20) });
+  }
+  while (chunks.length > CHUNKS) scene.remove(chunks.shift().mesh);
+  spray(at, V(0, 1, 0), Math.min(amount * 5, 60));
+}
+
+function updateChunks(dt) {
+  for (let i = chunks.length - 1; i >= 0; i--) {
+    const c = chunks[i];
+    c.age += dt;
+    if (c.age > 20) { scene.remove(c.mesh); chunks.splice(i, 1); continue; }
+    if (c.age > 17) c.mesh.scale.setScalar(c.size * Math.max((20 - c.age) / 3, 0.01));
+    if (c.rest) continue;
+    c.velocity.y -= Math.max(G, 1.7) * dt;
+    const at = c.mesh.position, x = at.x, z = at.z, from = at.y + 0.05;
+    at.addScaledVector(c.velocity, dt);
+    if (statics.some(s => at.distanceTo(s.pos) < s.radius && slabHolds(s, at))) { // off a wall
+      at.x = x; at.z = z;
+      c.velocity.x *= -0.3; c.velocity.z *= -0.3;
+    }
+    c.mesh.rotation.x += c.spin.x * dt; c.mesh.rotation.y += c.spin.y * dt; c.mesh.rotation.z += c.spin.z * dt;
+    const ground = mapHeight(at.x, at.z, from) + c.size * 0.6;
+    if (at.y > ground || c.velocity.y > 0) continue;
+    at.y = ground;
+    if (settings.blood === 'on' && c.velocity.y < -0.8)
+      stain(V(at.x, ground - c.size * 0.6, at.z), Y, c.size * (1 + Math.random()));
+    c.velocity.set(c.velocity.x * 0.5, -c.velocity.y * 0.25, c.velocity.z * 0.5);
+    c.spin.multiplyScalar(0.5);
+    if (c.velocity.length() < 0.35) c.rest = true;
+  }
+}
+const slabHolds = (s, p) => {
+  const l = p.clone().sub(s.pos).applyQuaternion(s.inv);
+  return Math.abs(l.x) < s.half.x && Math.abs(l.y) < s.half.y - 0.02 && Math.abs(l.z) < s.half.z;
+};
+
+function burstLimbs() {
+  for (const b of toBurst.splice(0)) if (ragdolls.includes(b.ragdoll) && b.part.broken) b.ragdoll.burst(b.part, b.at);
+}
+
 function clearBlood() {
+  for (const c of chunks.splice(0)) scene.remove(c.mesh);
+  toBurst.length = 0;
   drops.length = 0;
   stainMesh.count = stainCount = nextStain = 0;
   dropMesh.count = 0;
@@ -1551,7 +1848,7 @@ function clearBlood() {
 // ---------- Props ----------
 const props = [];
 const ragdolls = [];
-const allParts = () => ragdolls.flatMap(r => r.parts);
+const allParts = () => ragdolls.flatMap(r => r.parts.filter(p => !p.gone));
 const colors = [0xe84a4a, 0xf2a93b, 0xf5e14b, 0x4ac26b, 0x4a90e8, 0x9b59d0];
 let colorIndex = 0;
 const lambert = color => new THREE.MeshLambertMaterial({ color });
@@ -4534,6 +4831,7 @@ function blocked(at) {
 function makeAI(r, options) {
   const ai = {
     walking: false, detour: 0, cooldown: 0.8, swing: null, struck: false, stuck: 0, from: V(1e3, 0, 0), deadFor: 0,
+    running: false, fleeing: false, path: null, replan: 0, flight: null, gapWas: 0,
     crouch: 0, target: null, weapon: null, seeking: null, seekTime: 0, ignore: new Set(), calm: Infinity,
     stride: 0.55, stepTime: 0.34, windup: 0.7, damage: 12, range: 1.1, zombie: false, ...options,
     // Where each hand should be
@@ -4704,6 +5002,46 @@ function shootAt(r, player) {
   if (!hit && Math.random() < clamp(0.85 - away * 0.07, 0.2, 0.8)) hurtPlayer(WEAPON[prop.kind][0]);
 }
 
+// Walking into something? Try another way round for a moment
+function unstickRoute(ai, dt, pelvis) {
+  if ((ai.stuck += dt) <= 1.5) return;
+  const jammed = ai.walking && ai.from.distanceTo(flat(pelvis)) < 0.3;
+  ai.detour = jammed ? (Math.random() < 0.5 ? -1.4 : 1.4) : 0;
+  if (jammed) ai.path = null;
+  ai.from = flat(pelvis);
+  ai.stuck = 0;
+}
+
+// Only angry sandbox ragdolls run: in the games they fight to the end
+function wantsToFlee(r) {
+  if (mode !== 'sandbox' || settings.ragFlee === 'never') return false;
+  const maimed = r.parts.some(p => p.severed || p.broken);
+  const below = { 'badly hurt': 35, 'hurt': 65, 'any injury': 99.9 }[settings.ragFlee];
+  if (r.brain.health > below && !(maimed && settings.ragFlee !== 'badly hurt')) return false;
+  const here = r.byName.chest.body.position;
+  const friends = ragdolls.filter(o => o !== r && o.brain.ai && !o.brain.ai.fleeing && !o.brain.dead && !o.brain.out &&
+    here.distanceTo(o.byName.chest.body.position) < 10).length;
+  return friends < +settings.ragNerve;
+}
+
+// Somewhere reachable that is well away from you
+function refuge(from, player) {
+  const nav = navGrid(level);
+  const away = Math.atan2(from.x - player.x, from.z - player.z);
+  let best = null, bestScore = -Infinity;
+  for (let n = 0; n < 16; n++) {
+    const a = away + (Math.random() - 0.5) * (n < 10 ? 2 : 5), far = 5 + Math.random() * 7;
+    const x = clamp(from.x + Math.sin(a) * far, -38, 38), z = clamp(from.z + Math.cos(a) * far, -38, 38);
+    if (stepTo(nav, cellOf(x), cellOf(z), 0) < 0) continue;
+    const spot = V(x, 0, z);
+    // Far from you, out of your sight if possible, and not past you to get there
+    let score = Math.hypot(x - player.x, z - player.z) - Math.abs(Math.atan2(Math.sin(a - away), Math.cos(a - away))) * 4;
+    if (!clearLine(V(player.x, player.y + 1.5, player.z), V(x, 1.2, z))) score += 5;
+    if (score > bestScore) { best = spot; bestScore = score; }
+  }
+  return best || V(clamp(from.x * 2 - player.x, -38, 38), 0, clamp(from.z * 2 - player.z, -38, 38));
+}
+
 // One moment of an enemy's thinking: get there, then attack
 function fightStep(r, dt, player) {
   const ai = r.brain.ai, chest = toV(r.byName.chest.body.position), pelvis = toV(r.byName.pelvis.body.position);
@@ -4711,17 +5049,17 @@ function fightStep(r, dt, player) {
   // Down on the floor it needs its hands, and can only swipe at your legs
   if (r.brain.state === 'crawl') {
     disarm(r);
-    Object.assign(ai, { seeking: null, crouch: 0, walking: false, target: player });
+    Object.assign(ai, { seeking: null, crouch: 0, walking: false, running: false, target: player, fleeing: wantsToFlee(r) });
     const near = Math.hypot(player.x - chest.x, player.z - chest.z);
     ai.cooldown -= dt;
     if (ai.swing === null) {
-      if (near < 1 && ai.cooldown <= 0 && !r.brain.out) { ai.swing = 0; ai.struck = false; }
+      if (near < 1 && ai.cooldown <= 0 && !r.brain.out && !ai.fleeing) { ai.swing = 0; ai.struck = false; }
       return;
     }
     ai.swing += dt;
     if (!ai.struck && ai.swing > ai.windup) {
       ai.struck = true;
-      if (near < 1.2) hurtPlayer(ai.damage * 0.6);
+      if (near < 1.2 && !ai.fleeing) hurtPlayer(ai.damage * 0.6 * ragPower());
     }
     if (ai.swing > ai.windup + 0.4) { ai.swing = null; ai.cooldown = 1.5; }
     return;
@@ -4733,8 +5071,32 @@ function fightStep(r, dt, player) {
   const gun = ai.weapon?.item.type === 'gun';
   const range = ai.weapon ? WEAPON[ai.weapon.kind][1] : ai.range;
 
-  // Fetch a weapon first, if there is one close enough to be worth it
   const far = Math.hypot(player.x - pelvis.x, player.z - pelvis.z);
+  const floorY = groundHeight(pelvis.x, pelvis.z, pelvis.y);
+  const feet = V(pelvis.x, floorY, pelvis.z);
+  const playerFeet = V(player.x, groundHeight(player.x, player.z, player.y), player.z);
+
+  // Hurt, or unable to fight, with too few friends about? Then get away
+  ai.fleeing = !armed || wantsToFlee(r);
+  if (ai.fleeing) {
+    ai.seeking = null;
+    ai.swing = null;
+    ai.crouch = clamp(ai.crouch - dt * 3, 0, 1);
+    ai.flightTime -= dt;
+    if (!ai.flight || ai.flightTime <= 0 || Math.hypot(ai.flight.x - pelvis.x, ai.flight.z - pelvis.z) < 1.5) {
+      ai.flight = refuge(feet, playerFeet);
+      ai.flightTime = 4;
+      ai.path = null;
+    }
+    ai.walking = up && far < 18 && Math.hypot(ai.flight.x - pelvis.x, ai.flight.z - pelvis.z) > 0.6;
+    ai.running = ai.walking && r.usable('leg');
+    ai.target = ai.walking ? steer(ai, feet, ai.flight, dt) : player;
+    unstickRoute(ai, dt, pelvis);
+    return;
+  }
+  ai.flight = null;
+
+  // Fetch a weapon first, if there is one close enough to be worth it
   if (!ai.zombie && mode === 'sandbox' && !ai.weapon && r.usable(ai.hand) && up) {
     if (!ai.seeking || !props.includes(ai.seeking) || ai.seeking.holder || ai.seeking.rag) {
       const found = findWeapon(r, pelvis);
@@ -4745,11 +5107,20 @@ function fightStep(r, dt, player) {
 
   let goal = player, stop = ai.zombie || !gun ? range * 0.8 : range;
   if (ai.seeking) { goal = itemPoint(ai.seeking, ai.seeking.item.grip); stop = 0.45; }
-  ai.target = goal;
   const gap = Math.hypot(goal.x - pelvis.x, goal.z - pelvis.z);
+  const goalFeet = ai.seeking ? V(goal.x, groundHeight(goal.x, goal.z, goal.y + 0.1), goal.z) : playerFeet;
   const stooping = !!ai.seeking && gap < 0.65;
   ai.crouch = clamp(ai.crouch + (stooping && up ? dt * 2.5 : -dt * 2), 0, 1);
-  ai.walking = up && gap > stop && ai.crouch < 0.1;
+  // A gun also needs a clear line; being above or below you means there is still walking to do
+  const inPlace = gap <= stop && Math.abs(goalFeet.y - floorY) < 0.8 && (!gun || ai.seeking || clearLine(chest, player));
+  const shootingSpot = gun && !ai.seeking && gap <= range && clearLine(chest, player);
+  ai.walking = up && !inPlace && !shootingSpot && ai.crouch < 0.1;
+  // Sprint to close a long gap, or to catch you as you back off
+  const backingOff = gap > ai.gapWas + dt * 0.5;
+  ai.gapWas = gap;
+  if (backingOff) ai.chase = 1.5; else ai.chase = Math.max((ai.chase || 0) - dt, 0);
+  ai.running = ai.walking && r.usable('leg') && (gap > 4 || (ai.chase > 0 && gap > 2));
+  ai.target = ai.walking ? steer(ai, feet, goalFeet, dt) : goal;
 
   if (ai.seeking && up && (stooping || ai.crouch > 0.5)) {
     ai.seekTime += dt;
@@ -4758,12 +5129,7 @@ function fightStep(r, dt, player) {
     else if (ai.seekTime > 3.5) { ai.ignore.add(ai.seeking); ai.seeking = null; } // cannot get at it
   }
 
-  // Walking into something? Try another way round for a moment
-  if ((ai.stuck += dt) > 1.5) {
-    ai.detour = ai.walking && ai.from.distanceTo(flat(pelvis)) < 0.3 ? (Math.random() < 0.5 ? -1.4 : 1.4) : 0;
-    ai.from = flat(pelvis);
-    ai.stuck = 0;
-  }
+  unstickRoute(ai, dt, pelvis);
   ai.cooldown -= dt;
   if (!up || !armed || ai.seeking || r.brain.stumble > 0.4) { ai.swing = null; return; }
 
@@ -4788,7 +5154,7 @@ function fightStep(r, dt, player) {
         for (const hand of hands) if (hand.gun === 'hammer' || hand.held?.item?.type === 'melee') buzz(hand, 1, 100);
         r.brain.stumble = 1.4;
         r.brain.stumbleDir.copy(flat(chest.clone().sub(player)).normalize());
-      } else hurtPlayer(ai.weapon ? WEAPON[ai.weapon.kind][0] : ai.damage);
+      } else hurtPlayer((ai.weapon ? WEAPON[ai.weapon.kind][0] : ai.damage) * ragPower());
     }
   }
   if (ai.swing > ai.windup + 0.4) { ai.swing = null; ai.cooldown = mode === 'duel' ? 0.9 : 1.3; }
@@ -4917,6 +5283,7 @@ function tick(time) {
   updateHammer(dt);
   updateLooseNails(dt);
   updateBlood(dt);
+  updateChunks(dt);
   updateItems(dt);
   updatePreview();
   updateVignette(dt);
@@ -4925,6 +5292,7 @@ function tick(time) {
   moveEars();
   if (beam.visible && (beamTime -= dt) <= 0) beam.visible = false;
   if (dt > 0) {
+    searches = 0;
     updateGame(dt);
     for (const r of ragdolls) r.think(dt);
     for (let i = 0; i < 3; i++) {
@@ -4949,6 +5317,7 @@ function tick(time) {
     updateFeet(dt);
     stickC4();
     explode();
+    burstLimbs();
   }
 
   // Anything that falls out of the map is removed
