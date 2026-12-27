@@ -83,7 +83,8 @@ const SANDBOX = [
   ['Ragdoll senses', [
     ['ragWander', 'Wandering', ['on', 'off'], 'on'],
     ['ragSight', 'Eyesight', ['short', 'normal', 'sharp'], 'normal'],
-    ['ragBlock', 'Blocking', ['off', 'some', 'often'], 'some']
+    ['ragBlock', 'Blocking', ['off', 'some', 'often'], 'some'],
+    ['ragThrow', 'Throws weapons', ['on', 'off'], 'on']
   ]],
   ['Melee force', [forceRow('fPunch', 'Punch'), forceRow('fBat', 'Bat'), forceRow('fSword', 'Sword'),
     forceRow('fAxe', 'Axe'), forceRow('fCrowbar', 'Crowbar'), forceRow('fKnife', 'Knife')]],
@@ -96,6 +97,7 @@ const force = key => parseFloat(settings[key].slice(1));
 // How much stronger than a plain ragdoll they are: muscles, toughness and how hard they hit
 const ragPower = () => settings.ragStrength === 'limp' ? 0.35 : parseFloat(settings.ragStrength.slice(1));
 const PLAYER_SPEED = 2.4; // metres per second, for you and for a sprinting ragdoll
+const FLEE_SPEED = 1.4;   // running away is slower, so you can catch them
 try { Object.assign(settings, JSON.parse(localStorage.getItem('sandbox-settings') || '{}')); } catch {}
 // A choice saved by an older version may no longer exist
 for (const [key, , values, start] of sandboxRows) if (!values.includes(settings[key])) settings[key] = start;
@@ -1106,7 +1108,7 @@ function think(dt) {
 
   const standing = brain.state === 'stand';
   const f = V(0, 0, 1).applyQuaternion(yawQ(brain.yaw));
-  const player = camera.getWorldPosition(V());
+  const player = brain.ai?.foe ? headOf(brain.ai.foe) : camera.getWorldPosition(V()); // whoever it is up against
 
   // Turn to where it is going, or to whatever has its attention
   const mover = brain.ai || brain.roam;
@@ -1119,7 +1121,7 @@ function think(dt) {
     if (goingTo) {
       let turn = Math.atan2(goingTo.x - pos.x, goingTo.z - pos.z) + (mover.walking ? mover.detour || 0 : 0) - brain.yaw;
       turn = Math.atan2(Math.sin(turn), Math.cos(turn));
-      const quick = brain.ai?.running ? 7 : brain.ai?.lastSeen ? 3 : 1.8;
+      const quick = brain.ai?.fleeing ? 2.5 : brain.ai?.running ? 7 : brain.ai?.lastSeen ? 3 : 1.8;
       brain.yaw += clamp(turn, -quick * dt, quick * dt);
     }
   }
@@ -1144,7 +1146,7 @@ function think(dt) {
 
   // Stumbling steps to stay balanced, or walking somewhere on purpose
   if (running) {
-    brain.gait = (brain.gait || 0) + dt * 9;
+    brain.gait = (brain.gait || 0) + dt * (brain.ai.fleeing ? 6.5 : 9);
     brain.step = null;
     for (const s of ['L', 'R']) {
       const a = brain.gait + (s === 'L' ? 0 : Math.PI);
@@ -1311,7 +1313,7 @@ function think(dt) {
 function applyMuscles(h) {
   const state = brain.state;
   const m = brain.muscle;
-  const sprint = brain.ran ? V(Math.sin(brain.yaw), 0, Math.cos(brain.yaw)).multiplyScalar(PLAYER_SPEED * 1.2) : null; // a little extra for foot drag
+  const sprint = brain.ran ? V(Math.sin(brain.yaw), 0, Math.cos(brain.yaw)).multiplyScalar((brain.ai?.fleeing ? FLEE_SPEED : PLAYER_SPEED) * 1.2) : null; // a little extra for foot drag
   const carry = state === 'fall' ? byName.pelvis.body.velocity : sprint;
   for (const p of parts) {
     if (p.frozen || p.severed || p.broken || hands.some(hand => hand.part === p)) continue;
@@ -1375,8 +1377,9 @@ for (const p of parts) {
       }
       return;
     }
-    if (prop.holder || speed < 1.5) return;
-    if (speed > 3) { damage(p, (speed - 3) * Math.sqrt(prop.mass) * 4, 'blunt', toV(p.body.position)); provoke(); }
+    if (prop.holder || speed < 1.5 || prop.thrown?.by === ragdoll) return;
+    if (speed > 3) { damage(p, (speed - 3) * Math.sqrt(prop.mass) * 4, 'blunt', toV(p.body.position)); // A thrown or just-dropped weapon, or a bump mid-fight, is not your doing
+      if (!prop.thrown && !(prop.loose > performance.now()) && !brain.ai?.foe) provoke(); }
     // Something heavy coming down hard crushes what it lands on
     if (speed > 3.5 && prop.mass >= 4 && !armorOn(p) && settings.gore !== 'off' && p.name !== 'pelvis' && !/chest|abdomen/.test(p.name)) crush(p, toV(p.body.position));
     shove(p, toV(e.body.velocity).multiplyScalar(0.35));
@@ -1397,9 +1400,13 @@ function shove(part, velocity, limit = 4, hit = null) {
     p.body.velocity.z += velocity.z * k;
   }
   if (hit) {
-    damage(part, hit.damage, hit.kind, hit.point, direction, hit.along);
-    provoke();
-    if (brain.ai) alertTo(brain.ai, camera.getWorldPosition(V()));
+    const unaware = mode === 'heist' && !hit.by && brain.ai && !brain.ai.lastSeen;
+    damage(part, hit.damage * (unaware ? 5 : 1), hit.kind, hit.point, direction, hit.along);
+    if (!hit.by) {
+      if (brain.ai) { brain.ai.foe = null; brain.ai.pick = 5; } // you joined in, so now it is after you
+      provoke();
+      if (brain.ai) alertTo(brain.ai, camera.getWorldPosition(V()));
+    }
   }
   if (limp()) return;
   const strength = velocity.length();
@@ -3802,7 +3809,7 @@ const TABS = {
   armor: ['Armour', [1, 2, 3].flatMap(tier => Object.entries(ARMOR).map(([type, a]) => [type + tier, `${TIERS[tier].name} ${a.label}`]))],
   boom: ['Explosives', [['grenade', 'Grenade'], ['c4', 'C4'], ['detonator', 'Detonator'], ['tnt', 'TNT barrel'], ['detonate', 'Blow C4']]],
   tools: ['Tools', [
-    ['remove', 'Remover'], ['freeze', 'Freeze'], ['weld', 'Weld'], ['unweld', 'Unweld'], ['undo', 'Undo'],
+    ['remove', 'Remover'], ['fight', 'Fight'], ['freeze', 'Freeze'], ['weld', 'Weld'], ['unweld', 'Unweld'], ['undo', 'Undo'],
     ['clear', 'Clear all'], ['options', 'Options']
   ]],
   sandbox: ['Sandbox settings', []]
@@ -3979,7 +3986,7 @@ function updatePreview() {
   const hit = raycast(from, aim, 200);
   aimLine.visible = true;
   aimLine.scale.z = hit ? hit.distance : 5;
-  if (['remove', 'freeze', 'weld', 'unweld'].includes(selected)) {
+  if (['remove', 'freeze', 'weld', 'unweld', 'fight'].includes(selected)) {
     if (hit && (hit.prop || hit.part)) frameTarget(preview, hit);
   } else {
     const spot = placement(selected, hit, hit ? hit.world : from.clone().addScaledVector(aim, 5));
@@ -4704,10 +4711,21 @@ function spawn(kind, hit, point) {
 // Returns true if the shot did something
 function useTool(hit, point) {
   const target = hit && (hit.prop || hit.part) ? hit : null;
-  if (!['remove', 'freeze', 'weld', 'unweld'].includes(selected)) return spawn(selected, hit, point);
+  if (!['remove', 'freeze', 'weld', 'unweld', 'fight'].includes(selected)) return spawn(selected, hit, point);
   if (!target) { weldFirst = null; return false; }
   const body = (target.prop || target.part).body;
-  if (selected === 'remove') {
+  if (selected === 'fight') { // shoot one ragdoll, then another
+    const r = target.part?.ragdoll;
+    if (!r || r.brain.dead) return false;
+    const first = weldFirst?.rag;
+    if (!first || !ragdolls.includes(first) || first.brain.dead)
+      weldFirst = { body: r.byName.chest.body, half: V(0.2, 0.15, 0.13), rag: r };
+    else if (first !== r) {
+      startFight(first, r);
+      remember(() => { calmDown(first); calmDown(r); return true; });
+      weldFirst = null;
+    }
+  } else if (selected === 'remove') {
     if (target.prop) removeProp(target.prop); else removeRagdoll(target.part.ragdoll);
   } else if (selected === 'freeze') toggleFreeze(target);
   else if (selected === 'unweld') {
@@ -4740,7 +4758,7 @@ function shoot(hand) {
   beamTime = 0.08;
   buzz(hand, worked ? 1 : 0.3, 40);
   play(selected === 'remove' ? 'remove' : selected === 'freeze' ? 'freeze' : 'shoot', from);
-  if (worked && !['remove', 'freeze', 'weld', 'unweld'].includes(selected)) play('spawn', point);
+  if (worked && !['remove', 'freeze', 'weld', 'unweld', 'fight'].includes(selected)) play('spawn', point);
 }
 
 
@@ -4822,9 +4840,11 @@ holsterHammer();
 
 // ---------- Game modes and the lobby ----------
 const MODES = [
-  ['sandbox', 'Sandbox', 'Build, spawn and break anything. Every tool is on your belt and all settings are yours.'],
-  ['zombie', 'Zombie Survival', 'Waves of zombies hunt you. You only have a hammer. Aim for the head, block their swipes, and barricade with nails.'],
-  ['duel', 'Hammer Duel', 'One on one against a ragdoll with a hammer. Block its swing with yours, then hit back. Each win brings a tougher rival.']
+  ['sandbox', 'Sandbox', 'Build, spawn and break anything, with every tool and all the settings.'],
+  ['zombie', 'Zombie Survival', 'Waves of zombies and only a hammer. Aim for the head, block swipes and barricade with nails.'],
+  ['duel', 'Hammer Duel', 'One on one against armed and armoured rivals. Block, then hit back. Each win brings a tougher one.'],
+  ['heist', 'Heist', 'Sneak past the guards, grab all the gold, get back to the green ring. Blows on the unaware hit hard.'],
+  ['brawl', 'Brawl', 'Everyone against everyone, you included. Be the last one standing. Each round adds fighters.']
 ];
 const MAPS = [
   ['playground', 'Playground', 'A green park with a house, ramps, a tall deck, a jumping course and a walled arena.'],
@@ -4844,8 +4864,9 @@ const signMesh = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 1.8), new THREE.Mes
 signMesh.position.set(0, 1.55, -2.97);
 scene.add(signMesh);
 const SIGN_BUTTONS = [
-  ...MODES.map(([id, name, text], i) => ({ id: 'mode:' + id, name, text, x: 30 + i * 385, y: 150, w: 370, h: 300 })),
-  ...MAPS.map(([id, name, text], i) => ({ id: 'map:' + id, name, text, x: 30 + i * 577, y: 520, w: 563, h: 210 })),
+  ...MODES.map(([id, name, text], i) => ({ id: 'mode:' + id, name, text,
+    x: i < 3 ? 30 + i * 385 : 222 + (i - 3) * 385, y: i < 3 ? 140 : 330, w: 370, h: 180 })),
+  ...MAPS.map(([id, name, text], i) => ({ id: 'map:' + id, name, text, x: 30 + i * 577, y: 560, w: 563, h: 180 })),
   { id: 'start', name: 'START', x: 350, y: 765, w: 500, h: 110 }
 ];
 let signHovered = null;
@@ -4853,7 +4874,7 @@ let signHovered = null;
 function wrap(text, x, y, width) {
   let line = '';
   for (const word of text.split(' ')) {
-    if (line && sign.measureText(line + ' ' + word).width > width) { sign.fillText(line, x, y); line = word; y += 32; }
+    if (line && sign.measureText(line + ' ' + word).width > width) { sign.fillText(line, x, y); line = word; y += 28; }
     else line = line ? line + ' ' + word : word;
   }
   sign.fillText(line, x, y);
@@ -4867,18 +4888,18 @@ function drawSign() {
   sign.font = 'bold 54px sans-serif';
   sign.fillText('VR TOOL GUN', 600, 55);
   sign.font = 'bold 28px sans-serif';
-  sign.fillText('GAME MODE', 600, 120);
-  sign.fillText('MAP', 600, 490);
+  sign.fillText('GAME MODE', 600, 110);
+  sign.fillText('MAP', 600, 535);
   for (const b of SIGN_BUTTONS) {
     const on = b.id === 'mode:' + choice.mode || b.id === 'map:' + choice.map;
     sign.fillStyle = b.id === 'start' ? (signHovered === 'start' ? '#5ee08a' : '#2fae62') : on ? '#35d6ff' : b.id === signHovered ? '#3a4a6a' : '#1f2a40';
     sign.fillRect(b.x, b.y, b.w, b.h);
     sign.fillStyle = on || b.id === 'start' ? '#06121c' : '#ffffff';
     sign.font = `bold ${b.id === 'start' ? 56 : 36}px sans-serif`;
-    sign.fillText(b.name, b.x + b.w / 2, b.y + (b.text ? 42 : b.h / 2), b.w - 20);
+    sign.fillText(b.name, b.x + b.w / 2, b.y + (b.text ? 32 : b.h / 2), b.w - 20);
     if (!b.text) continue;
-    sign.font = '25px sans-serif';
-    wrap(b.text, b.x + b.w / 2, b.y + 98, b.w - 36);
+    sign.font = '23px sans-serif';
+    wrap(b.text, b.x + b.w / 2, b.y + 74, b.w - 24);
   }
   signTexture.needsUpdate = true;
 }
@@ -4924,7 +4945,8 @@ function travel(nextMode, map, x, z) {
   Object.keys(myArmor).forEach(unwear);
   mode = nextMode;
   loadLevel(map);
-  useBalanced(mode === 'zombie' || mode === 'duel');
+  useBalanced(mode !== 'sandbox' && mode !== 'lobby');
+  clearHeist();
   applySandbox();
   spawnAt.set(x, 0, z);
   // Turn to face forwards and move there, head and body together
@@ -4942,7 +4964,7 @@ function travel(nextMode, map, x, z) {
   menu.visible = false;
   signMesh.visible = mode === 'lobby';
   Object.assign(game, { health: 100, wave: 0, wait: 4, left: 0, sinceHurt: 9, over: 0, time: 0, note: '' });
-  hud.visible = mode === 'zombie' || mode === 'duel';
+  hud.visible = mode !== 'sandbox' && mode !== 'lobby';
   drawHud();
 }
 function goLobby() {
@@ -4980,7 +5002,9 @@ camera.add(redness);
 let hudText = '';
 
 function drawHud() {
-  const title = game.note || (mode === 'zombie' ? `Wave ${game.wave}  -  ${game.left} left` : mode === 'duel' ? `Round ${game.wave}` : 'Health');
+  const title = game.note || (mode === 'zombie' ? `Wave ${game.wave}  -  ${game.left} left` : mode === 'duel' ? `Round ${game.wave}`
+    : mode === 'brawl' ? `Brawl ${game.wave}  -  ${game.left} left`
+    : mode === 'heist' ? (game.left ? `Heist ${game.wave}  -  ${game.left} gold to go` : 'Get to the green ring!') : 'Health');
   const key = title + Math.ceil(game.health);
   if (key === hudText) return;
   hudText = key;
@@ -5017,7 +5041,7 @@ function hurtPlayer(amount) {
     return;
   }
   game.over = 5;
-  game.note = mode === 'zombie' ? `You died on wave ${game.wave}` : `Beaten in round ${game.wave}`;
+  game.note = mode === 'zombie' ? `You died on wave ${game.wave}` : mode === 'heist' ? `Caught on heist ${game.wave}` : `Beaten in round ${game.wave}`;
 }
 
 // ----- Enemies -----
@@ -5035,7 +5059,7 @@ function makeAI(r, options) {
   const ai = {
     walking: false, detour: 0, cooldown: 0.8, swing: null, struck: false, stuck: 0, from: V(1e3, 0, 0), deadFor: 0,
     sees: false, visible: false, spot: 0, lookTimer: 0, lastSeen: null, lastDir: V(), mood: 'idle',
-    spotted: 0, guard: 0, pause: 0.5, dest: null, faceAt: null,
+    spotted: 0, guard: 0, foe: null, throwing: null, throwWait: 2, closest: Infinity, noCloser: 0, pause: 0.5, dest: null, faceAt: null,
     running: false, fleeing: false, path: null, replan: 0, flight: null, gapWas: 0,
     crouch: 0, target: null, weapon: null, seeking: null, seekTime: 0, ignore: new Set(), calm: Infinity,
     stride: 0.55, stepTime: 0.34, windup: 0.7, damage: 12, range: 1.1, zombie: false, ...options,
@@ -5044,6 +5068,8 @@ function makeAI(r, options) {
       const sx = s === 'L' ? 1 : -1;
       const at = (side, up, forward) => V(side * sx * S, up * S, forward * S).applyQuaternion(facing).add(shoulder);
       const down = () => at(0.09, -0.57, 0.04);
+      // Winding back to throw, then whipping the arm forward
+      if (ai.throwing !== null && s === ai.hand) return ai.throwing < 0.4 ? at(0.2, 0.35, -0.2) : at(0, 0.15, 0.55);
       // Guard up: both hands and the weapon between you and its face
       if (ai.guard > 0 && ai.swing === null && !ai.seeking) return at(-0.12, s === ai.hand ? 0.05 : -0.08, 0.36);
       // Stooping to take hold of a weapon
@@ -5078,9 +5104,15 @@ function makeEnemy(x, z, y, kind, n) {
     damage: zombie ? 12 : 18 + n * 2,
     range: zombie ? 0.95 : 1.15
   });
-  if (!zombie) {
+  if (kind === 'duel') {
     r.brain.health = 100 + n * 12; // armour does the rest
     armRival(r, n);
+  } else if (kind === 'guard') {
+    r.skin.color.set(0x3b4a7a);
+    armRival(r, Math.min(n, 4));
+  } else if (kind === 'brawler') {
+    r.skin.color.set(colors[Math.floor(Math.random() * colors.length)]);
+    armRival(r, Math.min(n, 5));
   }
   return r;
 }
@@ -5206,6 +5238,7 @@ function disarm(r) {
   if (!prop) return;
   ai.weapon = null;
   prop.rag = null;
+  prop.loose = performance.now() + 3000;
   ai.fist.removeFromParent();
   ai.fist.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); });
   for (const child of r.byName['hand' + ai.hand].mesh.children) child.visible = true;
@@ -5256,8 +5289,10 @@ function shootAt(r, player) {
   scene.add(line);
   tracers.push({ line, age: 0 });
   play('bang', from, 0.7);
-  if (hit?.part) hit.part.ragdoll.shove(hit.part, aim.clone().multiplyScalar(prop.item.power), 14); // caught in the line of fire
-  if (!hit && Math.random() < clamp(0.85 - away * 0.07, 0.2, 0.8)) hurtPlayer(WEAPON[prop.kind][0]);
+  const foe = r.brain.ai.foe;
+  if (hit?.part) hit.part.ragdoll.shove(hit.part, aim.clone().multiplyScalar(prop.item.power), 14, // caught in the line of fire
+    foe ? { kind: 'bullet', damage: WEAPON[prop.kind][0] * 2, point: hit.world, by: r } : null);
+  if (!foe && !hit && Math.random() < clamp(0.85 - away * 0.07, 0.2, 0.8)) hurtPlayer(WEAPON[prop.kind][0]);
 }
 
 // Walking into something? Try another way round for a moment
@@ -5272,12 +5307,12 @@ function unstickRoute(ai, dt, pelvis) {
 
 // Only angry sandbox ragdolls run: in the games they fight to the end
 function wantsToFlee(r) {
-  if (mode !== 'sandbox' || settings.ragFlee === 'never') return false;
+  if (mode !== 'sandbox' || settings.ragFlee === 'never' || r.brain.ai.foe) return false;
   const maimed = r.parts.some(p => p.severed || p.broken);
   const below = { 'badly hurt': 35, 'hurt': 65, 'any injury': 99.9 }[settings.ragFlee];
   if (r.brain.health > below && !(maimed && settings.ragFlee !== 'badly hurt')) return false;
   const here = r.byName.chest.body.position;
-  const friends = ragdolls.filter(o => o !== r && o.brain.ai && !o.brain.ai.fleeing && !o.brain.dead && !o.brain.out &&
+  const friends = ragdolls.filter(o => o !== r && o.brain.ai && !o.brain.ai.fleeing && !o.brain.ai.foe && !o.brain.dead && !o.brain.out &&
     here.distanceTo(o.byName.chest.body.position) < 10).length;
   return friends < +settings.ragNerve;
 }
@@ -5338,6 +5373,13 @@ function senses(r, dt, player) {
   ai.spotted = Math.max(ai.spotted - dt, 0);
   if (r.brain.dead || r.brain.out > 0) { ai.sees = ai.visible = false; ai.spot = 0; return; }
   const head = toV(r.byName.head.body.position), far = head.distanceTo(player);
+  if (ai.foe) { // in an arranged fight it always knows where the other one is
+    ai.sees = inView(head, player);
+    ai.lastSeen = player.clone();
+    ai.mood = 'chase';
+    ai.chaseTime = 0;
+    return;
+  }
   if ((ai.lookTimer -= dt) <= 0) {
     ai.lookTimer = 0.1 + Math.random() * 0.05;
     ai.visible = canSee(r, player);
@@ -5372,13 +5414,13 @@ function senses(r, dt, player) {
 }
 
 // Does it stop your blow? Not from behind, not while off balance or mid-swing.
-function parries(r, part, at, hand) {
+function parries(r, part, at, hand, from = camera.getWorldPosition(V())) {
   const ai = r.brain.ai;
-  if (!ai || !ai.sees || settings.ragBlock === 'off' || r.brain.dead || r.brain.out > 0) return false;
+  if (!ai || !ai.sees || ai.fleeing || ai.throwing !== null || settings.ragBlock === 'off' || r.brain.dead || r.brain.out > 0) return false;
   if (r.brain.state !== 'stand' || r.brain.stumble > 0.3 || (ai.swing !== null && ai.swing > ai.windup)) return false;
   if (/thigh|shin|foot/.test(part.name) || !(r.usable('L') || r.usable('R')) || ai.weapon?.item.type === 'gun') return false;
-  const me = camera.getWorldPosition(V()), chest = r.byName.chest.body.position;
-  if (Math.abs(wrapAngle(Math.atan2(me.x - chest.x, me.z - chest.z) - r.brain.yaw)) > 1.3) return false;
+  const chest = r.byName.chest.body.position;
+  if (Math.abs(wrapAngle(Math.atan2(from.x - chest.x, from.z - chest.z) - r.brain.yaw)) > 1.3) return false;
   let chance = ai.zombie ? 0.2 : mode === 'duel' ? Math.min(0.3 + game.wave * 0.07, 0.75) : 0.45;
   if (!ai.weapon) chance *= 0.6;
   if (settings.ragBlock === 'often') chance *= 1.5;
@@ -5387,7 +5429,7 @@ function parries(r, part, at, hand) {
   ai.swing = null;
   ai.cooldown = Math.min(ai.cooldown, 0.3); // and hits back
   play('hammer', at);
-  buzz(hand, 1, 100);
+  if (hand) buzz(hand, 1, 100);
   return true;
 }
 
@@ -5425,7 +5467,7 @@ function roam(r, m, dt) {
   if (r.brain.state !== 'stand') return;
   // Follow the longest-standing one nearby
   let leader = null;
-  for (const o of ragdolls) {
+  for (const o of m.home ? [] : ragdolls) {
     if (o.uid >= r.uid || o.brain.dead || o.brain.state !== 'stand' || !!o.brain.ai !== !!r.brain.ai || o.brain.ai?.lastSeen) continue;
     if (o.byName.pelvis.body.position.distanceTo(at) < 9 && (!leader || o.uid < leader.uid)) leader = o;
   }
@@ -5438,8 +5480,8 @@ function roam(r, m, dt) {
   } else if ((m.pause -= dt) <= 0) {
     if (!m.dest || (m.destTime -= dt) <= 0) {
       // In the games they drift your way sooner or later, so nobody waits forever
-      const drawn = mode !== 'sandbox' && Math.random() < 0.55;
-      const centre = drawn ? camera.getWorldPosition(V()) : feet;
+      const drawn = !!m.home || (mode !== 'sandbox' && Math.random() < 0.55);
+      const centre = m.home || (drawn ? camera.getWorldPosition(V()) : feet);
       const a = Math.random() * Math.PI * 2, far = 2 + Math.random() * (drawn ? 6 : 7);
       const x = clamp(centre.x + Math.sin(a) * far, -38, 38), z = clamp(centre.z + Math.cos(a) * far, -38, 38);
       if (stepTo(navGrid(level), cellOf(x), cellOf(z), feet.y) >= 0) { m.dest = V(x, feet.y, z); m.destTime = 14; m.path = null; }
@@ -5537,6 +5579,11 @@ function showMark(r) {
 
 // Everything that happens in its head this moment
 function mindStep(r, dt, player) {
+  const foe = r.brain.ai?.foe;
+  if (foe && (foe.brain.dead || !ragdolls.includes(foe))) { // the fight is won
+    if (mode === 'brawl') { r.brain.ai.foe = null; r.brain.ai.pick = 0; } else calmDown(r);
+  }
+  else if (foe) player = headOf(foe);
   if (r.brain.ai) {
     senses(r, dt, player);
     if (!r.brain.dead) fightStep(r, dt, player);
@@ -5547,6 +5594,88 @@ function mindStep(r, dt, player) {
   }
   glance(r, dt, player);
   showMark(r);
+}
+
+const headOf = r => toV(r.byName.head.body.position);
+
+// An enemy's blow lands: on you, or on the ragdoll it is fighting
+function strike(r, amount, kind) {
+  const foe = r.brain.ai.foe;
+  if (!foe) return hurtPlayer(amount);
+  const roll = Math.random(); // mostly body blows, so a fight lasts a while
+  const part = roll < 0.12 ? foe.byName.head : roll < 0.4 ? foe.byName.abdomen : foe.byName.chest;
+  if (part.gone) return;
+  const at = toV(part.body.position), from = toV(r.byName.chest.body.position);
+  if (parries(foe, part, at, null, from)) { // blocked: the attacker reels
+    r.brain.stumble = 1.2;
+    r.brain.stumbleDir.copy(flat(from.clone().sub(at)).normalize());
+    return;
+  }
+  foe.shove(part, flat(at.clone().sub(from)).setLength(1.2), 4, { kind, damage: amount * 0.6, point: at, by: r });
+  foe.brain.stumble = Math.min(foe.brain.stumble, 0.4); // it flinches, but can still swing back
+  play('thud', at);
+}
+
+// What kind of wound each weapon makes
+const bladeKind = prop => !prop ? 'blunt' : /knife|sword|axe/.test(prop.kind) ? 'blade' : 'blunt';
+
+function throwWeapon(r, target) {
+  const prop = r.brain.ai.weapon;
+  if (!prop) return;
+  const foe = r.brain.ai.foe;
+  disarm(r);
+  const chest = toV(r.byName.chest.body.position);
+  const ahead = flat(target.clone().sub(chest)).normalize();
+  const from = chest.addScaledVector(ahead, 0.35 + prop.half.z).add(V(0, 0.25, 0)); // clear of itself
+  const aim = target.clone().add(V((Math.random() - 0.5) * 0.4, -0.25 + (Math.random() - 0.5) * 0.3, (Math.random() - 0.5) * 0.4));
+  const time = clamp(from.distanceTo(aim) / 10, 0.15, 1.3);
+  const velocity = aim.sub(from).divideScalar(time);
+  velocity.y += 0.5 * G * time; // lob it, to make up for the drop
+  const q = yawQ(Math.atan2(ahead.x, ahead.z) + Math.PI);
+  const spin = V(1, 0, 0).applyQuaternion(q).multiplyScalar(-11); // end over end
+  prop.body.position.set(from.x, from.y, from.z);
+  prop.body.quaternion.set(q.x, q.y, q.z, q.w);
+  prop.body.velocity.set(velocity.x, velocity.y, velocity.z);
+  prop.body.angularVelocity.set(spin.x, spin.y, spin.z);
+  prop.body.aabbNeedsUpdate = true;
+  prop.thrown = { by: r, foe, time: 1.8, last: from.clone(), damage: WEAPON[prop.kind][0] * ragPower() };
+  play('launch', from);
+}
+
+// Weapons in the air: do they hit you, or does your block knock them away?
+function updateThrown(dt) {
+  for (const p of props) {
+    const t = p.thrown;
+    if (!t) continue;
+    const at = toV(p.body.position);
+    p.body.collisionFilterMask = 1;
+    let over = (t.time -= dt) <= 0 || p.holder || p.body.velocity.length() < 2.5;
+    if (!over && !t.foe) {
+      const head = camera.getWorldPosition(V()), chest = head.clone().add(V(0, -0.45, 0));
+      if (segmentPointDistance(t.last, at, head) < 0.35 || segmentPointDistance(t.last, at, chest) < 0.4) {
+        if (blocked(at) || blocked(t.last)) {
+          play('hammer', at);
+          for (const hand of hands) if (hand.gun === 'hammer' || hand.held?.item?.type === 'melee') buzz(hand, 1, 100);
+        } else hurtPlayer(t.damage);
+        p.body.velocity.scale(-0.25, p.body.velocity);
+        over = true;
+      }
+    }
+    t.last.copy(at);
+    if (!over) continue;
+    p.thrown = null;
+    if (!p.holder) restoreMask(p.body, () => !!p.holder || !!p.rag || !!p.thrown);
+  }
+}
+
+// ----- Setting two ragdolls on each other -----
+function startFight(a, b) {
+  for (const [r, other] of [[a, b], [b, a]]) {
+    makeAngry(r, false);
+    const ai = r.brain.ai;
+    Object.assign(ai, { foe: other, calm: Infinity, callIn: null, fleeing: false, seeking: null });
+    alertTo(ai, headOf(other));
+  }
 }
 
 // One moment of an enemy's thinking: get there, then attack
@@ -5567,7 +5696,7 @@ function fightStep(r, dt, player) {
     ai.swing += dt;
     if (!ai.struck && ai.swing > ai.windup) {
       ai.struck = true;
-      if (near < 1.2 && !ai.fleeing) hurtPlayer(ai.damage * 0.6 * ragPower());
+      if (near < 1.2 && !ai.fleeing) strike(r, ai.damage * 0.6 * ragPower(), 'blunt');
     }
     if (ai.swing > ai.windup + 0.4) { ai.swing = null; ai.cooldown = 1.5; }
     return;
@@ -5585,6 +5714,28 @@ function fightStep(r, dt, player) {
   const feet = V(pelvis.x, floorY, pelvis.z);
   const playerFeet = V(threat.x, groundHeight(threat.x, threat.z, threat.y), threat.z);
 
+  // Desperate (badly hurt, or unable to get any closer)? Then throw the weapon at you
+  if (far < ai.closest - 0.4) { ai.closest = far; ai.noCloser = 0; }
+  else if (ai.sees && far > range) ai.noCloser += dt;
+  else ai.noCloser = 0;
+  ai.throwWait -= dt;
+  if (ai.throwing !== null) {
+    ai.throwing += dt;
+    ai.walking = ai.running = false;
+    ai.swing = null;
+    ai.faceAt = player;
+    if (!up || r.brain.stumble > 0.6 || !ai.weapon) ai.throwing = null; // interrupted
+    else if (ai.throwing > 0.55) { throwWeapon(r, player); ai.throwing = null; ai.noCloser = 0; }
+    return;
+  }
+  if (settings.ragThrow === 'on' && up && ai.sees && ai.weapon?.item.type === 'melee' && ai.throwWait <= 0 &&
+      (r.brain.health < 40 || ai.noCloser > 4) && far > 1.8 && far < 11 && clearLine(chest, player)) {
+    ai.throwing = 0;
+    ai.throwWait = 5;
+    play('shout', chest);
+    return;
+  }
+
   // Hurt, or unable to fight, with too few friends about? Then get away
   ai.fleeing = !!ai.lastSeen && (!armed || wantsToFlee(r));
   if (ai.fleeing) {
@@ -5598,7 +5749,7 @@ function fightStep(r, dt, player) {
       ai.path = null;
     }
     ai.walking = up && far < 18 && Math.hypot(ai.flight.x - pelvis.x, ai.flight.z - pelvis.z) > 0.6;
-    ai.running = ai.walking && r.usable('leg');
+    ai.running = ai.walking && r.usable('leg') && far > 2.5; // cornered, it only stumbles about
     ai.stride = ai.quick.stride; ai.stepTime = ai.quick.stepTime;
     ai.target = ai.walking ? steer(ai, feet, ai.flight, dt) : threat;
     unstickRoute(ai, dt, pelvis);
@@ -5667,13 +5818,15 @@ function fightStep(r, dt, player) {
     return;
   }
   if (ai.swing === null) {
-    if (far < range && Math.abs(player.y - chest.y) < 1.1 && ai.cooldown <= 0) { ai.swing = 0; ai.struck = false; }
+    if (far < range && Math.abs(player.y - chest.y) < (ai.foe ? 1.7 : 1.1) && ai.cooldown <= 0) { ai.swing = 0; ai.struck = false; }
     return;
   }
   ai.swing += dt;
   if (!ai.struck && ai.swing > ai.windup + 0.12) {
     ai.struck = true;
-    if (far < range + 0.3) {
+    if (far < range + 0.3 && ai.foe) {
+      strike(r, (ai.weapon ? WEAPON[ai.weapon.kind][0] : ai.damage) * ragPower(), bladeKind(ai.weapon));
+    } else if (far < range + 0.3) {
       const guard = player.clone().add(flat(chest.clone().sub(player)).normalize().multiplyScalar(0.3)).add(V(0, -0.08, 0));
       if (blocked(guard)) {
         play('hammer', guard);
@@ -5694,9 +5847,9 @@ function updateSandboxFight(dt) {
   let angry = 0;
   for (const r of ragdolls) {
     const ai = r.brain.ai;
-    if (ai && (r.brain.dead || settings.ragAnger === 'never' || (ai.calm -= dt) <= 0)) calmDown(r);
+    if (ai && (r.brain.dead || (!ai.foe && settings.ragAnger === 'never') || (ai.calm -= dt) <= 0)) calmDown(r);
     if (!r.brain.ai) { mindStep(r, dt, player); continue; }
-    angry++;
+    if (!ai.foe) angry++;
     // Shout for help once it has had a moment on its feet or on the ground
     if (ai.callIn !== null && !r.brain.out && (ai.callIn -= dt) <= 0) {
       ai.callIn = null;
@@ -5735,6 +5888,123 @@ function spawnPoint() {
   return { x: 0, z: -12 };
 }
 
+// ----- Heist -----
+const loot = [];
+const goldMaterial = new THREE.MeshLambertMaterial({ color: 0xffc629, emissive: 0x6a4a00 });
+const exitRing = new THREE.Mesh(new THREE.TorusGeometry(0.9, 0.05, 8, 40), new THREE.MeshBasicMaterial({ color: 0x3cff7a }));
+exitRing.rotation.x = Math.PI / 2;
+exitRing.visible = false;
+scene.add(exitRing);
+
+function clearHeist() {
+  for (const g of loot.splice(0)) scene.remove(g);
+  exitRing.visible = false;
+}
+
+// Open ground, well away from where you start and from the other spots
+function openSpot(taken) {
+  const nav = navGrid(level);
+  for (let tries = 0; tries < 300; tries++) {
+    const x = (Math.random() - 0.5) * 52, z = (Math.random() - 0.5) * 52;
+    if (Math.hypot(x - spawnAt.x, z - spawnAt.z) < 12 || taken.some(t => Math.hypot(x - t.x, z - t.z) < 9)) continue;
+    const here = nav.heights(cellOf(x) * CELLS + cellOf(z));
+    if (here.length === 1 && here[0] === 0) return V(x, 0, z);
+  }
+  return V(0, 0, -15 - taken.length * 3);
+}
+
+function startHeist() {
+  clearHeist();
+  for (const r of [...ragdolls]) removeRagdoll(r);
+  const gold = Math.min(2 + game.wave, 6), spots = [];
+  for (let i = 0; i < gold; i++) {
+    const at = openSpot(spots);
+    spots.push(at);
+    const bar = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.18, 0.2), goldMaterial);
+    bar.position.set(at.x, 0.45, at.z);
+    scene.add(bar);
+    loot.push(bar);
+  }
+  const guards = Math.min(3 + game.wave, 10);
+  for (let i = 0; i < guards; i++) {
+    const home = spots[i % spots.length], a = Math.random() * Math.PI * 2;
+    const r = makeEnemy(home.x + Math.sin(a) * 2, home.z + Math.cos(a) * 2, 0, 'guard', game.wave);
+    r.brain.ai.home = home.clone();
+  }
+  exitRing.position.set(spawnAt.x, 0.05, spawnAt.z);
+  exitRing.visible = true;
+  game.left = gold;
+}
+
+function updateHeist(dt, player) {
+  if (game.wait > 0) {
+    game.wait -= dt;
+    game.note = `Get ready... ${Math.ceil(game.wait)}`;
+    if (game.wait <= 0) { game.note = ''; game.wave++; game.health = 100; startHeist(); }
+    return;
+  }
+  const touch = hands.filter(h => h.model).map(h => h.grip.getWorldPosition(V()));
+  for (let i = loot.length - 1; i >= 0; i--) {
+    const g = loot[i];
+    g.rotation.y += dt * 1.5;
+    // Walk into it or touch it
+    const near = Math.hypot(player.x - g.position.x, player.z - g.position.z) < 0.7 && player.y < 2.6;
+    if (!near && !touch.some(p => p.distanceTo(g.position) < 0.3)) continue;
+    scene.remove(g);
+    loot.splice(i, 1);
+    game.left = loot.length;
+    play('spawn', g.position);
+    for (const hand of hands) buzz(hand, 0.7, 80);
+  }
+  if (!loot.length && Math.hypot(player.x - spawnAt.x, player.z - spawnAt.z) < 0.9) {
+    exitRing.visible = false;
+    game.wait = 6;
+    play('weld');
+  }
+}
+
+// ----- Brawl: everyone for themselves -----
+function pickTarget(r, player) {
+  const ai = r.brain.ai, at = r.byName.pelvis.body.position;
+  // You count as a touch further off than you are, so they are not all on you at once
+  let best = null, bestFar = Math.hypot(player.x - at.x, player.z - at.z) + 2;
+  for (const o of ragdolls) {
+    if (o === r || o.brain.dead || !o.brain.ai) continue;
+    const far = o.byName.pelvis.body.position.distanceTo(at);
+    if (far < bestFar) { best = o; bestFar = far; }
+  }
+  ai.foe = best;
+  ai.seeking = null;
+  alertTo(ai, best ? headOf(best) : player);
+}
+
+function updateBrawl(dt, player, alive) {
+  if (game.wait > 0) {
+    game.wait -= dt;
+    game.note = `Get ready... ${Math.ceil(game.wait)}`;
+    if (game.wait > 0) return;
+    game.note = '';
+    game.wave++;
+    game.health = 100;
+    for (const r of [...ragdolls]) removeRagdoll(r);
+    const count = Math.min(2 + game.wave, 9);
+    for (let i = 0; i < count; i++) {
+      const spot = spawnPoint();
+      makeEnemy(spot.x, spot.z, 0, 'brawler', game.wave).brain.ai.pick = 0.5 + Math.random();
+    }
+    game.left = count;
+    return;
+  }
+  for (const r of alive) {
+    const ai = r.brain.ai;
+    if ((ai.pick = (ai.pick || 0) - dt) > 0) continue;
+    ai.pick = 3 + Math.random() * 2;
+    pickTarget(r, player);
+  }
+  game.left = alive.length;
+  if (!alive.length) game.wait = 6;
+}
+
 function updateGame(dt) {
   redness.material.opacity = Math.max(redness.material.opacity - dt * 1.2, game.over ? 0.3 : 0);
   redness.visible = redness.material.opacity > 0.01;
@@ -5759,6 +6029,12 @@ function updateGame(dt) {
   for (const r of [...enemies]) if (r.brain.dead) {
     disarm(r);
     if ((r.brain.ai.deadFor += dt) > 8) { stripRagdoll(r); removeRagdoll(r); }
+  }
+
+  if (mode === 'heist' || mode === 'brawl') {
+    if (mode === 'heist') updateHeist(dt, player); else updateBrawl(dt, player, alive);
+    for (const r of ragdolls) if (r.brain.ai && !r.brain.dead) mindStep(r, dt, player); else if (r.brain.ai) showMark(r);
+    return drawHud();
   }
 
   // Waves of zombies, or one rival after another
@@ -5845,6 +6121,7 @@ function tick(time) {
       unstick();
     }
     syncPlayer();
+    updateThrown(dt);
     updateFeet(dt);
     stickC4();
     explode();
